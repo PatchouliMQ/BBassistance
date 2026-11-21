@@ -1,0 +1,15 @@
+# Local data, user-provided references, and generated output.
+/gameCapture/
+/ocr_models/
+/data/
+/runtime/
+/build/
+/dist/
+/release/
+/.idea/
+/.venv/
+/.pytest_cache/
+/__pycache__/
+__pycache__/
+*.py[cod]
+*.log

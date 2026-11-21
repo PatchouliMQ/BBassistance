@@ -1,0 +1,23 @@
+崩崩小助手 v2.0 · Windows x64 便携版
+
+1. 将压缩包完整解压到你有写入权限的目录，保持崩崩小助手.exe 和 _internal 在同一层。双击 EXE 启动，无需安装应用或 Python。
+
+2. 游戏界面识别需要自行准备与当前游戏版本匹配的参考图。将本地 gameCapture 目录放在 EXE 旁边，或者设置 B2_CAPTURE_ROOT 指向你自己的参考图目录。保留模板的相对路径与文件名，可参考源码中的 bh2_assistant/models.py、entry.py、daily.py、bonus.py 和 raid.py。部分功能会读取相应图片，准备完成后重开应用。
+
+   程序首次使用 EasyOCR 时会尝试下载所需模型。需要离线使用时，可预先从 EasyOCR Model Hub 下载 CRAFT 和 zh_sim_g2，解压模型文件到 %USERPROFILE%\.EasyOCR\model。
+   https://www.jaided.ai/easyocr/modelhub/
+
+3. 在 Windows 版 MuMu 模拟器中启动《崩坏学园2》，登录自己的账号。推荐一个实例和 1920×1080 分辨率。打开崩崩小助手，点击「自动检测」。若未检测到，可填写该实例的 ADB 地址再连接。应用使用 MuMu 自带的 adb.exe 或你自行配置的 Android SDK Platform-Tools。
+   https://developer.android.com/tools/releases/platform-tools
+
+4. 如需手动指定 ADB，可在解压目录打开 PowerShell，把第一行的路径替换成你本机的 adb.exe。
+   $env:ADB_PATH = 'C:\实际目录\platform-tools\adb.exe'
+   & '.\崩崩小助手.exe'
+
+5. 首次运行建议选择「单账号 · 当前登录」。BONUS 关卡依赖 MuMu 的 D 右移、S 下移、K 攻击键位。使用全自动团本时也需要 A 左移。需要处理指定账号或多个账号时，先在游戏里确认对应账号已出现在切换列表，再在本工具中登记。
+
+6. data 和 runtime 会在应用运行时记录你的本机账号标识、进度、配置和排障信息。分享给别人时请转发原始压缩包。
+
+本项目代码采用 GNU AGPL v3，随包提供 LICENSE。第三方组件的许可文本位于 THIRD-PARTY-NOTICES。
+本版本的对应源码及构建脚本
+https://github.com/PatchouliMQ/BBassistance/tree/v2.0
