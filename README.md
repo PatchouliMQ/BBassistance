@@ -1,48 +1,57 @@
 # BBassistance · 崩崩小助手
 
-崩崩小助手是《崩坏学园2》的 Windows 桌面辅助工具，通过 MuMu 模拟器的 ADB 连接预览游戏和处理日常。v2.0 支持单账号、登记账号批量处理、社团奖励、每周兑换与团本。
+崩崩小助手是《崩坏学园2》的 Windows 辅助工具。它通过 MuMu 模拟器处理每日好感度、社团奖励、周六兑换和团本，支持定时启动。
 
-## 使用便携版
+## 快速开始
 
-从 [v2.0 Release](https://github.com/PatchouliMQ/BBassistance/releases/tag/v2.0) 下载 Windows x64 ZIP，完整解压到可写目录，运行 `崩崩小助手.exe`。保持 `_internal` 与 EXE 同目录。先启动 MuMu，再回到助手检测并选择已连接的 ADB 设备；若应用未自动发现 ADB，可设置 `ADB_PATH` 为本机 `adb.exe` 的绝对路径。
+1. 从 [v2.1 Release](https://github.com/PatchouliMQ/BBassistance/releases/tag/v2.1) 下载 Windows x64 免安装包，完整解压到可写目录。保持 `崩崩小助手.exe` 与 `_internal` 在同一层，双击 EXE。这个包已包含识别素材和 OCR 模型。
+2. 在 MuMu 打开游戏，再在助手里点「自动检测」。确认预览显示正确的游戏实例。检测不到时，可填写实例地址并点「连接」，也可用 `ADB_PATH` 指定本机 `adb.exe` 的路径。
+3. 选择一种账号模式，点「启动日常任务处理」。
 
-应用可以直接打开和预览游戏。自动处理需要使用者自备视觉模板。将模板放在 EXE 或 `app.py` 同目录的 `gameCapture` 下，也可把 `B2_CAPTURE_ROOT` 设为模板目录的绝对路径；重新打开助手后生效。
+| 模式 | 使用方式 |
+| --- | --- |
+| 单账号 · 当前登录 | 处理游戏当前账号。支持官服和 B 服。B 服玩家需要先手动登录并进入大厅。 |
+| 多账号处理 | 目前仅支持处理官服。官服账号先出现在游戏的账号切换列表，再到「账号管理」登记并激活。助手按登记顺序处理，跳过本游戏日已有成功记录的账号。 |
+| 单账号 · 指定账号 | 目前仅支持处理官服。在「账号管理」里选择一个已登记的官服账号作为目标。 |
 
-### 配置外部识别文件
+「启用定时启动」按电脑本机的 24 小时时钟触发。可选「多账号处理」或「单账号 · 当前登录」，默认关闭，预设 05:00 和多账号。开关、时间和模式会自动保存。到点需保持电脑唤醒、应用运行、MuMu 已连接。每天最多触发一次，已有任务在运行时跳过并写入日志。多账号完成记录仍按游戏的北京时间 04:00 换日。
 
-以自己的游戏画面制作识别模板，按各模块引用的相对路径与文件名摆放。全画面模板使用游戏内容截图；按钮、标题与弹窗核心区模板使用模块对应的局部区域。
+周六启动应用时，「奖励兑换」默认开启。兑换码由使用者在对应窗口填写和更新。
 
-| 功能 | 模板目录 | 源码中的文件名和用途 |
-| --- | --- | --- |
-| 登录、启动更新及登入弹窗 | `001ref-game_launching&updating`、`002ref-login`、`003ref-after_login`、`004ref-to_lobby` | [entry.py](bh2_assistant/entry.py) |
-| 窗口预览与日常 | `classification`、`004ref-to_lobby` | [models.py](bh2_assistant/models.py) 的 `REFERENCE_STATES` 与 [daily.py](bh2_assistant/daily.py) 的 `DAILY_ASSETS` 及各任务所用文件 |
-| 活动和团本 | `classification`、`extra-tuanben` | [bonus.py](bh2_assistant/bonus.py) 与 [raid.py](bh2_assistant/raid.py) |
+## 体力消耗任务
 
-界面初始检查使用 `classification/basicStatus/基础大厅状态.png`、`classification/basicDailyTasks/存在感任务界面.png`、`classification/basicDailyTasks/每日存在感特征示意图.png`，以及 `003ref-after_login` 下的 `AFTER_LOGIN_DAILY_SIGN_IN_POPUP_full.png`。不同任务会继续检查各自所需模板，缺少模板时请按提示补齐。ZIP 和仓库源码包均以模板外置方式分发。
+180（当天有这项时）、200 和 300 体力任务共用游戏内的累计消耗进度。助手读取「每日存在感」，按距离 300 的差额安排最多三场双倍 BONUS。常见的 BONUS 每场消耗 50 体力，勾选双倍券后为 100 体力。例如已达到 120/300，本轮计划两场。
 
-EasyOCR 首次使用中文识别时可从其官方来源下载模型。离线使用可准备官方 `craft_mlt_25k.pth` 与 `zh_sim_g2.pth`，一起放在启动文件同目录的 `ocr_models` 中。使用已有 EasyOCR 缓存时可以沿用 EasyOCR 的默认路径。
+1. 进入「战斗 → 活动」，选择仍开放的难度 B 活动。若第二页 BONUS 尚未解锁，先打第一页的前置关。前置关消耗的体力由游戏计入累计进度，前置战斗本身不算作计划中的双倍 BONUS 场次。
+2. 每个账号本轮在 A01–A10 中选用按编号找到的第一套名称含「自动」或「割草」的方案。找不到匹配时沿用当前套装，无法确认套装列表时停止。出战优先选用「备用装备」助战。
+3. 战斗时只向右分段移动，套装需能在移动时自动清怪（**建议徽章携带“萌欸萌欸Q“，武器携带7星的”RH“，其他装备可以选择亲密度未满的装备**）。MuMu 可用 `D` 右移，助手也可用屏幕摇杆。
+4. 体力不足时，尝试领取存在感的可领奖励，再核对是否还能继续。双倍券不够或同一关连续失败两次时停止刷图。收尾以存在感面板实际显示的任务进度和领奖状态为准。
 
-账号登记、运行设置与完成记录保存在启动目录的 `data`，运行日志保存在 `runtime`。如要分享程序，请使用首次启动前的原始 ZIP。
+## 团本
 
-## 源码启动与重建
+已进入游戏后，可点右侧「团本 · 当前账号」单独执行。也可勾选「日常完成后处理团本」，助手会在各账号日常成功后处理该账号的团本，再切换到下一账号。开关会自动保存。
 
-在 Windows x64 上使用带有 Tk 的 Python 3.12。在仓库根目录运行：
+入口是「战斗 → 活动 → 精神羁绊 → 精神同调」。助手支持三个普通关加首领和七关两种布局。七关按 1–3、4–6、首领三段开放。助手处理当前开放的关卡，每场结算后重新检查地图和贡献。关卡的个人贡献已达 20%，或社团同步率已达 100% 时跳过该关。
+
+| 套装 | 配置和执行方式 |
+| --- | --- |
+| 全自动 | 在 A01–A10 中优先选用名称含「全自动」的第一套。请预先把**爱溢之姬、龙之财宝、再见猫耳**及所需配置配好。角色会自动前进，确认到达关卡末尾和通关光环后，助手短按一次左移转向。 |
+| 团本／打团 | 未找到全自动套时，查找名称含「团本」或「打团」的第一套。**原装需配置服装「普西芬妮·黑宴」、第一武器「愿望杯」、第一徽章「萌诶萌诶Q」、第二徽章「双界的交织点」或「LILAC H」**。助手短点愿望杯启动右行，到达末尾后解除效果并分段左移。 |
+
+MuMu 可配置 `A` 左移。右侧「末尾确认等待」范围为 2–12 秒，默认 4 秒，控制背景需要连续稳定多久，调整后会自动保存。使用愿望杯且已确认自动右行时，若入场约 30 秒仍未确认到达末尾，助手会尝试解除愿望杯并左移。
+
+入场、战斗结束前和结算后的剧情会自动跳过。死亡时点「返回」，确认退出后重新检查关卡进度。团本未开放、体力不足、缺少合适套装或无法确认关卡状态时，助手会停止该账号的团本并留下日志。日常和团本各有结果，团本进度以日志和游戏关卡状态为准。
+
+## 本机记录和源码
+
+账号管理、设置和处理记录在本机 `data`，日志和排障截图在 `runtime`。分享给别人时，请转发原始 ZIP。
+
+源码采用 GNU AGPL v3。在 Windows x64 上使用 Python 3.12 安装依赖并运行，也可从源码构建应用。[许可证](https://github.com/PatchouliMQ/BBassistance/blob/v2.1/LICENSE)
 
 ```powershell
 python -m pip install -r requirements.txt
 python app.py
+python -m unittest discover -s tests
 ```
 
-制作 Windows 便携版：
-
-```powershell
-python -m pip install pyinstaller==6.22.3
-python -m PyInstaller --noconfirm B2Console.spec
-python scripts/archive_portable_release.py dist/B2Console release/BBassistance-v2.0-Windows-x64.zip
-```
-
-自检命令 `python app.py --verify-package` 检查基本运行组件与随程序分发的 EasyOCR 字符数据。可使用 `python -m unittest discover -s tests` 运行独立于模板的测试。
-
-## 许可
-
-项目源码采用 [GNU Affero General Public License v3.0](LICENSE)。便携版包含独立的第三方运行库，适用其随附许可。使用者自行准备的识别模板与 OCR 权重遵循各自的权利和许可。
+从源码运行游戏功能时，把自己的识别参考图放在 `gameCapture`，或通过 `B2_CAPTURE_ROOT` 指定目录。独立的第三方运行库见便携包随附许可。[识别素材的路径和用途](https://github.com/PatchouliMQ/BBassistance/tree/v2.1/bh2_assistant)
