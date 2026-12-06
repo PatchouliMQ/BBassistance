@@ -13,14 +13,14 @@ from xml.etree import ElementTree
 import cv2
 import numpy as np
 
-from .adb import AdbCancelled, AdbClient
+from .adb import AdbCancelled, AdbClient, activity_package
 from .daily import DailyAutomation
 from .entry import (
     EntryFrame, LoginState, PostLoginFlow, PostLoginState, StartupFlow, login_list_bottom_visible,
     login_switch_entry_visible,
     in_game_navigation_visible, login_state, post_login_state,
 )
-from .recovery import GAME_PACKAGE, game_ui_visible, login_account_switch_visible
+from .recovery import BILIBILI_GAME_PACKAGE, GAME_PACKAGE, game_ui_visible, login_account_switch_visible
 from .screen import content_bounds, content_crop, visual_distance
 
 
@@ -568,30 +568,38 @@ class LoginAccountAutomation:
         self.adb.restart_package(self.serial, GAME_PACKAGE)
         return self.wait_for_login_page(timeout_seconds)
 
+    def _existing_game_session(self, frame: np.ndarray) -> np.ndarray | None:
+        if login_state(frame) is not LoginState.UNKNOWN:
+            return None
+        if post_login_state(frame) is not PostLoginState.UNKNOWN:
+            return self._post_login().normalize(frame)
+        # A running game can already be in a daily subpage. Confirm the
+        # persistent navigation in two frames before handing it back.
+        if in_game_navigation_visible(frame) or game_ui_visible(frame):
+            time.sleep(1)
+            current = self.adb.screenshot(self.serial)
+            if login_state(current) is LoginState.UNKNOWN and (
+                in_game_navigation_visible(current) or game_ui_visible(current)
+            ):
+                if post_login_state(current) is not PostLoginState.UNKNOWN:
+                    return self._post_login().normalize(current)
+                self.logger("当前账号已在游戏内子页，交由日常导航回大厅")
+                return current
+        if DailyAutomation.presence_claim_summary_visible(frame):
+            return frame
+        return None
+
     def prepare_current(self, timeout_seconds: float = 60.0) -> np.ndarray:
         """Enter the existing session without changing its account."""
         frame = self.adb.screenshot(self.serial)
-        activity = self.adb.current_activity(self.serial)
-        if GAME_PACKAGE in activity and login_state(frame) is LoginState.UNKNOWN:
-            observed = post_login_state(frame)
-            if observed is not PostLoginState.UNKNOWN:
-                return self._post_login().normalize(frame)
-            # A running game can already be in a daily subpage. Confirm the
-            # persistent navigation in two frames before handing it back.
-            if in_game_navigation_visible(frame) or game_ui_visible(frame):
-                time.sleep(1)
-                current = self.adb.screenshot(self.serial)
-                if login_state(current) is LoginState.UNKNOWN and (
-                    in_game_navigation_visible(current) or game_ui_visible(current)
-                ):
-                    observed = post_login_state(current)
-                    if observed is not PostLoginState.UNKNOWN:
-                        return self._post_login().normalize(current)
-                    self.logger("当前账号已在游戏内子页，交由日常导航回大厅")
-                    return current
-            if DailyAutomation.presence_claim_summary_visible(frame):
-                return frame
-        if GAME_PACKAGE not in activity:
+        package = activity_package(self.adb.current_activity(self.serial))
+        if package in (GAME_PACKAGE, BILIBILI_GAME_PACKAGE):
+            existing = self._existing_game_session(frame)
+            if existing is not None:
+                return existing
+            if package == BILIBILI_GAME_PACKAGE:
+                self._fail("BILIBILI_IN_GAME_REQUIRED", "请先在 B 服手动登录并进入游戏大厅", frame)
+        else:
             self.logger("001 启动游戏，保留当前账号")
             self.adb.start_package(self.serial, GAME_PACKAGE)
         frame, state = self._startup().wait(timeout_seconds, accept_in_game=True)

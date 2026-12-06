@@ -8,6 +8,7 @@ from bh2_assistant.accounts import AccountError, AccountRecord, AccountSnapshot
 from bh2_assistant.entry import LoginState
 from bh2_assistant.processing import AccountDailyCoordinator, ProcessingMode
 from bh2_assistant.processing_history import ProcessingHistory
+from bh2_assistant.recovery import GAME_PACKAGE
 from bh2_assistant.workflow import DailyRunOutcome
 
 
@@ -21,6 +22,7 @@ class AccountDailyCoordinatorTests(TestCase):
         self.root = Path(directory)
         self.history = ProcessingHistory(self.root / "history")
         self.adb = Mock()
+        self.adb.current_activity.return_value = f"ActivityRecord{{a1b2c3 u0 {GAME_PACKAGE}/.MainActivity t20}}"
         self.store = Mock()
         self.run_account = Mock()
         self.login_factory = self.enterContext(patch("bh2_assistant.processing.LoginAccountAutomation"))
@@ -93,6 +95,24 @@ class AccountDailyCoordinatorTests(TestCase):
 
         self.login_factory.assert_not_called()
         self.run_account.assert_not_called()
+        self.assertIsNone(self.history.read(account.email, day=TODAY))
+
+    def test_bilibili_session_is_excluded_from_registered_account_modes(self):
+        account = AccountRecord("a@example.com", True)
+        self.store.load.return_value = AccountSnapshot((account,), False, 1, account.email)
+        self.adb.current_activity.return_value = (
+            "ActivityRecord{a1b2c3 u0 com.miHoYo.HSoDv2BiliBiliRelease/.MainActivity t20}"
+        )
+
+        for mode in (ProcessingMode.MULTI, ProcessingMode.SPECIFIED):
+            with self.subTest(mode=mode), self.assertRaisesRegex(AccountError, "B 服.*当前登录"):
+                self.coordinator.run(mode)
+
+        self.login_factory.assert_not_called()
+        self.run_account.assert_not_called()
+        self.adb.start_package.assert_not_called()
+        self.adb.restart_package.assert_not_called()
+        self.adb.tap.assert_not_called()
         self.assertIsNone(self.history.read(account.email, day=TODAY))
 
     def test_switch_only_title_can_start_an_explicit_account_run_without_restart(self):

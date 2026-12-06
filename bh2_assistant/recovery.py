@@ -12,6 +12,7 @@ from .screen import content_bounds, content_crop
 
 
 GAME_PACKAGE = "com.miHoYo.HSoDv2Original"
+BILIBILI_GAME_PACKAGE = "com.miHoYo.HSoDv2BiliBiliRelease"
 
 
 @dataclass(frozen=True)

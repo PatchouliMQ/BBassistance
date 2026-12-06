@@ -11,12 +11,12 @@ from tkinter import messagebox, ttk
 import cv2
 from PIL import Image, ImageTk
 
+from . import __version__
 from .adb import AdbCancelled, AdbClient, AdbError
 from .accounts import AccountError, AccountStore, LoginAccountAutomation, mask_email
 from .bonus import BonusAutomation
 from .daily import (
     AutomationBlocked,
-    DAILY_ASSETS,
     DailyAutomation,
     DailyPage,
     DailyTaskId,
@@ -25,7 +25,7 @@ from .daily import (
 )
 from .entry import EntryFrame, LoginState, NAV_REFERENCE, POPUP_DIR, login_state, login_switch_entry_visible
 from .models import GameState, Recognition, SUGGESTED_ACTIONS
-from .paths import CAPTURE_ROOT as REFERENCE_ROOT, PROJECT_ROOT as ROOT_DIR
+from .paths import APP_ROOT, CAPTURE_ROOT as REFERENCE_ROOT, PROJECT_ROOT as ROOT_DIR
 from .processing import (
     AccountDailyCoordinator,
     AccountRunResult,
@@ -36,14 +36,17 @@ from .processing_history import ProcessingHistory, ProcessingHistoryError, game_
 from .raid_combat import RAID_TAIL_WAIT_CHOICES, RAID_TAIL_WAIT_DEFAULT
 from .recovery import GameRecovery
 from .redemption_settings import RedemptionSettings, redemption_enabled_by_default
+from .scheduled_start import SCHEDULED_MODES, ScheduledStart, ScheduledStartSettings
 from .screen import content_bounds, content_crop
 from .vision import ReferenceRecognizer
 from .workflow import DAILY_TASKS, DailyRunOutcome, DailyWorkflow
 
 
 AUTO_REFRESH_INTERVAL_MS = 3000
+SCHEDULE_CHECK_INTERVAL_MS = 1000
+APP_VERSION = f"v{__version__}"
 REFERENCE_SETUP_MESSAGE = (
-    f"请把自行准备的识别模板放在 {REFERENCE_ROOT}，或设置 B2_CAPTURE_ROOT 后重新启动。"
+    f"请把识别模板放在 {REFERENCE_ROOT}，或设置 B2_CAPTURE_ROOT 后重新启动。"
 )
 
 TASK_HANDLERS = {
@@ -80,7 +83,10 @@ class AutomationConsole:
 
     def __init__(self):
         self.root = tk.Tk()
-        self.root.title("崩崩小助手 v2.0 · 每日好感度")
+        self.root.title(f"崩崩小助手 {APP_VERSION} · 每日好感度")
+        icon = APP_ROOT / "assets" / "B2Console.ico"
+        if icon.is_file():
+            self.root.iconbitmap(default=str(icon))
         self.root.geometry("1280x820")
         self.root.minsize(1040, 700)
         self.root.configure(bg=self.BG)
@@ -91,7 +97,7 @@ class AutomationConsole:
         self.recognizer = None
         try:
             if (
-                all((REFERENCE_ROOT / DAILY_ASSETS[key]).is_file() for key in ("home", "presence", "presence_badge"))
+                all(daily_asset(REFERENCE_ROOT, key).is_file() for key in ("home", "presence", "presence_badge"))
                 and any(path.is_file() for path in (REFERENCE_ROOT / POPUP_DIR).rglob(NAV_REFERENCE))
             ):
                 self.recognizer = ReferenceRecognizer(REFERENCE_ROOT, crop_content=True)
@@ -103,6 +109,21 @@ class AutomationConsole:
         self.account_store = AccountStore(ROOT_DIR / "data" / "accounts.json")
         self.processing_history = ProcessingHistory(ROOT_DIR / "data" / "processing_history")
         self.redemption_settings = RedemptionSettings(ROOT_DIR / "data" / "redemption_code.txt")
+        self.scheduled_start_settings = ScheduledStartSettings(ROOT_DIR / "data" / "scheduled_start.json")
+        try:
+            self.scheduled_start = self.scheduled_start_settings.load()
+        except (OSError, ValueError):
+            self.scheduled_start = ScheduledStart()
+            schedule_load_failed = True
+        else:
+            schedule_load_failed = False
+        self.schedule_enabled_var = tk.BooleanVar(self.root, value=self.scheduled_start.enabled)
+        self.schedule_hour_var = tk.StringVar(self.root, value=f"{self.scheduled_start.hour:02d}")
+        self.schedule_minute_var = tk.StringVar(self.root, value=f"{self.scheduled_start.minute:02d}")
+        self.schedule_mode_var = tk.StringVar(self.root, value=self.scheduled_start.mode.value)
+        self._schedule_check_id: str | None = None
+        self._scheduled_checked_day = None
+        self._scheduled_processing_active = False
         self.raid_option_path = ROOT_DIR / "data" / "raid_after_daily.enabled"
         self.raid_after_daily = self.raid_option_path.is_file()
         self.raid_option_var = tk.BooleanVar(self.root, value=self.raid_after_daily)
@@ -154,6 +175,9 @@ class AutomationConsole:
         if self.recognizer is None:
             self.state_var.set("等待识别模板")
             self._log(REFERENCE_SETUP_MESSAGE)
+        if schedule_load_failed:
+            self._log("ERROR  无法读取定时启动设置，请重新选择定时选项。")
+        self._schedule_check_id = self.root.after(SCHEDULE_CHECK_INTERVAL_MS, self._check_scheduled_start)
         try:
             self.redemption_code = self.redemption_settings.load_code()
         except (OSError, ValueError):
@@ -177,6 +201,8 @@ class AutomationConsole:
     def _on_close(self):
         self._cancel_event.set()
         self._stop_auto_refresh()
+        if self._schedule_check_id is not None:
+            self.root.after_cancel(self._schedule_check_id)
         self.root.destroy()
 
     @property
@@ -212,7 +238,7 @@ class AutomationConsole:
         header.pack(fill="x", padx=26, pady=(18, 8))
         tk.Label(header, text="崩崩小助手", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 21, "bold")).pack(side="left")
         tk.Label(header, text="  SCREEN RECOGNITION CONSOLE", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 10)).pack(side="left", pady=(9, 0))
-        badge = tk.Label(header, text="v2.0", bg="#11364b", fg=self.GREEN, font=("Consolas", 10, "bold"), padx=14, pady=7)
+        badge = tk.Label(header, text=APP_VERSION, bg="#11364b", fg=self.GREEN, font=("Consolas", 10, "bold"), padx=14, pady=7)
         badge.pack(side="right", pady=3)
         self._button(header, "账号管理", self.open_account_manager, secondary=True).pack(side="right", padx=(0, 10), pady=3)
         self.redemption_button = self._button(header, "", self.open_redemption_settings, secondary=True)
@@ -288,19 +314,69 @@ class AutomationConsole:
         ).pack(fill="x", padx=18, pady=(3, 6))
         self.process_accounts_button = self._button(panel, "启动日常任务处理", self.start_account_processing)
         self.process_accounts_button.pack(fill="x", padx=18)
-        tk.Frame(panel, bg="#19324b", height=1).pack(fill="x", padx=18, pady=14)
-        self.manual_refresh_button = self._button(
-            panel, "手动刷新画面", self.capture_and_recognize, secondary=True,
-        )
-        self.manual_refresh_button.pack(fill="x", padx=18)
-        tk.Label(
-            panel,
-            text="ADB 画面会每 3 秒自动刷新",
-            bg=self.PANEL,
-            fg=self.MUTED,
-            anchor="w",
-            font=("Segoe UI", 8),
-        ).pack(fill="x", padx=18, pady=(6, 0))
+        tk.Frame(panel, bg="#19324b", height=1).pack(fill="x", padx=18, pady=(9, 5))
+        self._build_scheduled_start_controls(panel)
+
+    def _build_scheduled_start_controls(self, panel):
+        tk.Checkbutton(
+            panel, text="启用定时启动", variable=self.schedule_enabled_var, command=self._save_scheduled_start,
+            bg=self.PANEL, fg=self.TEXT, activebackground=self.PANEL, activeforeground=self.CYAN,
+            selectcolor=self.PANEL_2, font=("Segoe UI", 9), anchor="w",
+        ).pack(fill="x", padx=18)
+
+        time_row = tk.Frame(panel, bg=self.PANEL)
+        time_row.pack(fill="x", padx=18, pady=(3, 4))
+        tk.Label(time_row, text="本机时间", bg=self.PANEL, fg=self.MUTED, font=("Segoe UI", 8)).pack(side="left")
+        hour = ttk.Combobox(time_row, textvariable=self.schedule_hour_var, state="readonly",
+                            values=tuple(f"{number:02d}" for number in range(24)), width=3)
+        hour.pack(side="left", padx=(6, 0))
+        tk.Label(time_row, text=":", bg=self.PANEL, fg=self.TEXT).pack(side="left")
+        minute = ttk.Combobox(time_row, textvariable=self.schedule_minute_var, state="readonly",
+                              values=tuple(f"{number:02d}" for number in range(60)), width=3)
+        minute.pack(side="left")
+        mode = ttk.Combobox(panel, textvariable=self.schedule_mode_var, state="readonly",
+                            values=tuple(choice.value for choice in SCHEDULED_MODES))
+        mode.pack(fill="x", padx=18)
+        for control in (hour, minute, mode):
+            control.bind("<<ComboboxSelected>>", self._save_scheduled_start)
+
+    def _save_scheduled_start(self, _event=None):
+        try:
+            schedule = ScheduledStart(
+                self.schedule_enabled_var.get(), int(self.schedule_hour_var.get()),
+                int(self.schedule_minute_var.get()), ProcessingMode(self.schedule_mode_var.get()),
+            )
+            self.scheduled_start_settings.save(schedule)
+        except (ValueError, OSError) as exc:
+            self.schedule_enabled_var.set(self.scheduled_start.enabled)
+            self.schedule_hour_var.set(f"{self.scheduled_start.hour:02d}")
+            self.schedule_minute_var.set(f"{self.scheduled_start.minute:02d}")
+            self.schedule_mode_var.set(self.scheduled_start.mode.value)
+            self._show_error(f"无法保存定时启动设置：{exc}")
+            return
+        self.scheduled_start = schedule
+
+    def _check_scheduled_start(self):
+        self._schedule_check_id = self.root.after(SCHEDULE_CHECK_INTERVAL_MS, self._check_scheduled_start)
+        local_now = datetime.now()
+        local_day = local_now.date()
+        schedule = self.scheduled_start
+        if not schedule.is_due(local_now) or self._scheduled_checked_day == local_day:
+            return
+        if not self._busy and self._device_detection_inflight and not self.device_var.get().strip():
+            return
+        self._scheduled_checked_day = local_day
+        try:
+            if not self.scheduled_start_settings.claim_day(local_day):
+                return
+        except OSError as exc:
+            self._log(f"ERROR  无法记录本次定时启动：{exc}")
+            return
+        if self._busy:
+            self._log(f"本机 {local_now:%H:%M} 已有任务在运行，跳过本次定时启动")
+            return
+        self._log(f"本机 {local_now:%H:%M} 定时启动 · {schedule.mode.value}")
+        self._start_daily_processing(schedule.mode, scheduled=True)
 
     def _build_preview_panel(self, body):
         panel = self._panel(body)
@@ -467,8 +543,6 @@ class AutomationConsole:
                 self.request_manual_stop()
                 return
             self._show_error("已有任务正在执行，请等待当前步骤结束。")
-            return
-        if not self._require_recognition_templates():
             return
         self._cancel_event.clear()
         self._active_task_id = task_id
@@ -938,57 +1012,33 @@ class AutomationConsole:
         self._show_error(f"账号切换已停止：{message}")
 
     def start_account_processing(self):
-        """Run all daily work for whichever account the game currently uses."""
+        """Start or stop the manually selected daily processing mode."""
 
         if self._busy:
             self.request_manual_stop()
             return
-        if ProcessingMode(self.processing_mode_var.get()) is not ProcessingMode.CURRENT:
-            self.start_all_account_processing()
-            return
-        serial = self._require_device()
+        self._start_daily_processing(ProcessingMode(self.processing_mode_var.get()))
+
+    def _start_daily_processing(self, mode: ProcessingMode, *, scheduled: bool = False):
+        show_error = self._show_error
+        if scheduled:
+            show_error = lambda message: self._log(f"ERROR  定时启动未能开始：{message}")
+        serial = self._require_device(on_error=show_error)
         if not serial:
             return
-        self._cancel_event.clear()
-        self._busy = True
-        self._processing_serial = serial
-        self._reset_daily_statuses()
-        self._active_full_run_button = self.process_accounts_button
-        self.process_accounts_button.configure(
-            state="normal",
-            text="手动停止",
-            bg="#9d3344",
-            fg="white",
-            activebackground="#c74458",
-        )
-        self._set_daily_buttons_state("disabled")
-        self._log("启动当前游戏账号的日常任务处理；不会进行账号切换")
-        threading.Thread(
-            target=self._current_account_processing_worker,
-            args=(serial, self._requested_redemption_code()),
-            daemon=True,
-        ).start()
-
-    def start_all_account_processing(self):
-        """Run the batch or the explicitly selected account."""
-
-        if self._busy:
-            self.request_manual_stop()
-            return
-        serial = self._require_device()
-        if not serial:
-            return
-        try:
-            snapshot = self.account_store.load()
-            if not snapshot.accounts:
-                raise AccountError("账号管理为空，请先登记账号")
-            resolve_processing_accounts(snapshot, self.processing_mode_var.get())
-        except (ValueError, AccountError) as exc:
-            self._show_error(str(exc))
-            return
+        if mode is not ProcessingMode.CURRENT:
+            try:
+                snapshot = self.account_store.load()
+                if not snapshot.accounts:
+                    raise AccountError("账号管理为空，请先登记账号")
+                resolve_processing_accounts(snapshot, mode)
+            except (ValueError, AccountError) as exc:
+                show_error(str(exc))
+                return
 
         self._cancel_event.clear()
         self._busy = True
+        self._scheduled_processing_active = scheduled
         self._processing_serial = serial
         self._reset_daily_statuses()
         self._active_full_run_button = self.process_accounts_button
@@ -997,13 +1047,16 @@ class AutomationConsole:
             activebackground="#c74458",
         )
         self._set_daily_buttons_state("disabled")
-        mode = self.processing_mode_var.get()
-        self._log(f"一键清理日常：启动{mode}全流程")
-        threading.Thread(
-            target=self._account_processing_worker,
-            args=(serial, mode, self._requested_redemption_code()),
-            daemon=True,
-        ).start()
+        redemption_code = self._requested_redemption_code()
+        if mode is ProcessingMode.CURRENT:
+            self._log("启动当前游戏账号的日常任务处理")
+            worker = self._current_account_processing_worker
+            args = (serial, redemption_code)
+        else:
+            self._log(f"一键清理日常：启动{mode.value}全流程")
+            worker = self._account_processing_worker
+            args = (serial, mode.value, redemption_code)
+        threading.Thread(target=worker, args=args, daemon=True).start()
 
     def _current_account_processing_worker(self, serial: str, redemption_code: str | None):
         try:
@@ -1127,6 +1180,7 @@ class AutomationConsole:
 
     def _account_processing_finished(self, results):
         self._busy = False
+        self._scheduled_processing_active = False
         self._set_daily_buttons_state("normal")
         self._reset_execution_buttons()
         self._refresh_account_view()
@@ -1146,6 +1200,8 @@ class AutomationConsole:
 
     def _account_processing_failed(self, message: str):
         self._busy = False
+        scheduled = self._scheduled_processing_active
+        self._scheduled_processing_active = False
         self._set_daily_buttons_state("normal")
         self._reset_execution_buttons()
         if self._cancel_event.is_set() or "手动停止" in message:
@@ -1153,7 +1209,10 @@ class AutomationConsole:
             self._set_runtime_status("已手动停止；不会继续发送游戏操作", self.WARN)
             self._log("账号日常处理已由用户手动停止")
             return
-        self._show_error(f"账号日常处理启动失败：{message}")
+        if scheduled:
+            self._log(f"ERROR  定时账号日常处理失败：{message}")
+        else:
+            self._show_error(f"账号日常处理启动失败：{message}")
 
     def refresh_devices(self):
         try:
@@ -1641,10 +1700,7 @@ class AutomationConsole:
             self._publish_bonus_progress(result.successful_runs)
 
             if result.failed_in_combat:
-                message = (
-                    "BONUS 关连续失败2次。请检查第二件武器是否为空想瓶子或"
-                    "具有全屏攻击效果的无限弹药武器，并检查其余装备是否为自动套。"
-                )
+                message = "BONUS 关连续失败2次。请检查当前自动套能否在仅向右移动时自动清怪。"
             elif result.stopped_for_stamina:
                 message = (
                     f"BONUS 因体力不足提前停止：成功 {result.successful_runs} 次，"
@@ -1924,21 +1980,17 @@ class AutomationConsole:
         except AdbError as exc:
             self._show_error(str(exc))
 
-    def _require_recognition_templates(self) -> bool:
-        if self.recognizer is None:
-            self._show_error(REFERENCE_SETUP_MESSAGE)
-            return False
-        return True
-
-    def _require_device(self, *, require_templates: bool = True) -> str | None:
-        if require_templates and not self._require_recognition_templates():
+    def _require_device(self, *, require_templates: bool = True, on_error=None) -> str | None:
+        report_error = self._show_error if on_error is None else on_error
+        if require_templates and self.recognizer is None:
+            report_error(REFERENCE_SETUP_MESSAGE)
             return None
         serial = self.device_var.get().strip()
         if not self.adb.available:
-            self._show_error("未找到 ADB。请安装 Android platform-tools，或设置 ADB_PATH 后重启应用。")
+            report_error("未找到 ADB。请安装 Android platform-tools，或设置 ADB_PATH 后重启应用。")
             return None
         if not serial:
-            self._show_error("请先刷新并选择一台在线设备。")
+            report_error("请先刷新并选择一台在线设备。")
             return None
         return serial
 

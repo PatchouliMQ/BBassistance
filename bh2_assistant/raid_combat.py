@@ -113,7 +113,40 @@ def raid_exit_halo_visible(frame):
     perimeter = white[rim] & ~(white[inside] | white[outside])
     quadrants = perimeter.reshape(-1, 4, 18).sum(axis=2)
     # Require a thin ring with bright arcs across three quadrants.
-    return bool(((perimeter.mean(axis=1) >= .30) & ((quadrants >= 3).sum(axis=1) >= 3)).any())
+    if ((perimeter.mean(axis=1) >= .30) & ((quadrants >= 3).sum(axis=1) >= 3)).any():
+        return True
+    return _occluded_exit_halo_visible(hsv, rim, perimeter)
+
+
+def _occluded_exit_halo_visible(hsv, rim, perimeter):
+    """Find the far edge and concentric gold marks through foreground props."""
+    candidates = np.flatnonzero(perimeter.sum(axis=1) >= 10)
+    arcs = perimeter[candidates]
+    streak = arcs[:, :-3] & arcs[:, 1:-2] & arcs[:, 2:-1] & arcs[:, 3:]
+    # At least four consecutive samples on each side of the far edge.
+    far_edge = streak[:, 36:52].any(axis=1) & streak[:, 56:69].any(axis=1)
+    if not far_edge.any():
+        return False
+
+    arcs = arcs[far_edge]
+    near_white = np.logical_or.reduce([np.roll(arcs, offset, axis=1) for offset in range(-2, 3)])
+    near_white[:, :36] = False
+    points = tuple(axis[candidates[far_edge]] for axis in rim)
+    centers = tuple((axis[:, :1] + axis[:, 36:37]) * .5 for axis in points)
+    radii = tuple(axis - center for axis, center in zip(points, centers))
+    gold = cv2.inRange(hsv, (15, 42, 215), (39, 150, 255)) != 0
+
+    def gold_at(scale):
+        return gold[tuple(np.rint(center + radius * scale).astype(np.intp)
+                          for center, radius in zip(centers, radii))]
+
+    # Confirm the inner gold markings at one radius rather than treating a
+    # large, continuous gold highlight or the prop paint as a halo.
+    for scale in (.68, .72, .76, .80, .84):
+        inner_ring = gold_at(scale) & ~(gold_at(scale - .10) | gold_at(scale + .10))
+        if ((inner_ring & near_white).sum(axis=1) >= 5).any():
+            return True
+    return False
 
 
 def camera_advanced_right(previous, current):
@@ -153,19 +186,17 @@ class RaidCombatController:
             time.sleep(min(.1,max(0,deadline-time.monotonic())))
 
     def observe_battle(self):
-        """Give brief HUD occlusion time to clear before handing off to settlement."""
+        """Resolve story overlays and give brief HUD occlusion time to clear."""
         interrupted = False
         for attempt in range(4):
             if attempt:
                 self.pause(.6)
-            frame = self.adb.screenshot(self.serial)
+            captured = self.adb.screenshot(self.serial)
+            frame = self.dialogue(captured)
+            interrupted = interrupted or frame is not captured
             if raid_battle_hud_visible(frame):
                 return frame, True, interrupted
             interrupted = True
-            resolved = self.dialogue(frame)
-            if resolved is not frame and raid_battle_hud_visible(resolved):
-                return resolved, True, interrupted
-            frame = resolved
         return frame, False, interrupted
 
     def run(self, frame, *, timeout=180, tail_wait_seconds=RAID_TAIL_WAIT_DEFAULT):
@@ -266,14 +297,19 @@ class RaidCombatController:
 
     def leave_tail(self, frame):
         if self.full_auto:
-            self.daily.logger('团本全自动：尾部仅短按一次 A 调整朝向')
-            if not CombatController._focus_mumu_window():
-                raise AutomationBlocked('无法聚焦 MuMu，未发送全自动左转按键')
-            try:
-                CombatController._host_key(0x41,True)
-                self.pause(.15)
-            finally:
-                CombatController._host_key(0x41,False)
+            if CombatController._focus_mumu_window():
+                self.daily.logger('团本全自动：尾部仅短按一次 A 调整朝向')
+                try:
+                    CombatController._host_key(0x41, True)
+                    self.pause(.15)
+                finally:
+                    CombatController._host_key(0x41, False)
+            else:
+                frame, in_battle, _ = self.observe_battle()
+                if not in_battle:
+                    return frame
+                self.daily.logger('团本全自动：MuMu 未聚焦，使用屏幕摇杆短向左一次调整朝向')
+                self._swipe_left(frame, 150)
             for _ in range(30):
                 self.pause(1)
                 frame, in_battle, _ = self.observe_battle()
@@ -289,13 +325,16 @@ class RaidCombatController:
             frame, in_battle, _ = self.observe_battle()
             if not in_battle:
                 return frame
-            bounds=content_bounds(frame)
-            x,y=bounds.point(.132,.775)
-            end_x,end_y=bounds.point(.075,.775)
-            self.adb.swipe(self.serial,x,y,end_x,end_y,180)
+            self._swipe_left(frame, 180)
             self.pause(.5)
         self.daily.capture('BUG-raid-left-exit-unconfirmed')
         raise AutomationBlocked('团本向左移动后未确认通关，已释放按键；保留现场等待补充处理')
+
+    def _swipe_left(self, frame, duration_ms):
+        bounds = content_bounds(frame)
+        start = bounds.point(.132, .775)
+        end = bounds.point(.075, .775)
+        self.adb.swipe(self.serial, *start, *end, duration_ms)
 
     def use_cup(self, frame):
         x, y = content_bounds(frame).point(.785, .880)

@@ -16,10 +16,18 @@ except ModuleNotFoundError:  # Report the project setup problem when OCR is firs
     easyocr = None
 
 from .adb import AdbClient
-from .entry import LoginState, in_game_navigation_visible, login_state
-from .paths import OCR_MODEL_ROOT, PROJECT_ROOT
+from .entry import (
+    SHOP_TOKEN_EXPIRY_CONFIRM,
+    LoginState,
+    PostLoginState,
+    in_game_navigation_visible,
+    login_state,
+    post_login_state,
+    shop_token_expiry_notice_visible,
+)
+from .paths import CAPTURE_ROOT, OCR_MODEL_ROOT
 from .recovery import login_account_switch_visible, post_login_announcement_visible
-from .screen import content_bounds, content_crop, locate_feature_template, visual_distance
+from .screen import FeatureMatch, content_bounds, content_crop, locate_feature_template, visual_distance
 from .vision import ReferenceRecognizer
 
 # ── OCR singleton (lazy init, shared across all DailyAutomation instances) ──
@@ -171,8 +179,9 @@ def daily_asset(reference_root: Path, name: str) -> Path:
 
     return Path(reference_root) / DAILY_ASSETS[name]
 
-# Keep account-specific captures with the local data, outside the supplied templates.
-_ACCOUNT_LOBBIES_ROOT = PROJECT_ROOT / "data" / "account_lobbies"
+# Account-specific lobby directory.  Each account gets a sub-directory under
+# ``gameCapture/accounts/<email>/`` where the saved lobby screenshot lives.
+_ACCOUNT_LOBBIES_ROOT = CAPTURE_ROOT / "accounts"
 
 # OCR keyword hints for page detection.  When image matching is ambiguous these
 # keywords (detected via HSV colour-mask region analysis) help disambiguate.
@@ -474,7 +483,8 @@ class DailyAutomation:
             return None
         best_score = -1.0
         best_center = None
-        for scale in np.linspace(scales[0], scales[1], 20):
+        scale_values = scales[:1] if scales[0] == scales[1] else np.linspace(scales[0], scales[1], 20)
+        for scale in scale_values:
             target_width = round(template.shape[1] * float(scale))
             target_height = round(template.shape[0] * float(scale))
             if (
@@ -546,7 +556,9 @@ class DailyAutomation:
             and scores["首页_青色高亮"] >= 0.08
             and scores["首页_青色高亮"] >= max(other_highlights, default=0.0) + 0.045
         )
-        return bool(home_selected and recognised >= 5), scores
+        # Translucent unselected buttons can pick up an animated lobby's
+        # background. Their inner navigation symbols have a separate matcher.
+        return bool(home_selected and (recognised >= 5 or in_game_navigation_visible(frame))), scores
 
     @staticmethod
     def lobby_left_sidebar_visible(frame: np.ndarray) -> bool:
@@ -650,7 +662,12 @@ class DailyAutomation:
         raise AutomationBlocked(self.report.blocker)
 
     def wait_for_state(
-        self, check: Callable[[np.ndarray], bool], label: str, *, timeout: float = 5.0
+        self,
+        check: Callable[[np.ndarray], bool],
+        label: str,
+        *,
+        timeout: float = 5.0,
+        recheck_at_timeout: bool = False,
     ) -> np.ndarray:
         """Wait for a specific positive postcondition after an input."""
         deadline = time.monotonic() + timeout
@@ -660,7 +677,10 @@ class DailyAutomation:
             if check(current):
                 return current
             if time.monotonic() >= deadline:
-                self.capture(f"BUG-{label}-unverified")
+                evidence = self.adb.screenshot(self.serial)
+                if recheck_at_timeout and check(evidence):
+                    return evidence
+                self.capture(f"BUG-{label}-unverified", frame=evidence)
                 raise AutomationBlocked(f"未能确认{label}")
             time.sleep(0.5)
 
@@ -845,7 +865,7 @@ class DailyAutomation:
         """Save *frame* as the account-specific clean lobby reference.
 
         Each account gets its own sub-directory under
-        ``data/account_lobbies/<email>/``.  This per-account reference makes
+        ``gameCapture/accounts/<email>/``.  This per-account reference makes
         lobby detection reliable across different event banners, promotions and
         bottom-nav layouts that otherwise confuse the shared reference set.
         """
@@ -934,16 +954,7 @@ class DailyAutomation:
     # ── Lobby detection ───────────────────────────────────────────────────
 
     def is_lobby(self, frame: np.ndarray | None = None) -> bool:
-        """Return True when the game is on the home/lobby page.
-
-        Layers (first match wins):
-        1. Image-fingerprint HOME match, verified by OCR (must contain lobby keywords
-           like 首页/任务/使魔/装备).
-        2. Account-specific SIFT feature match (most reliable when available).
-        3. Hard exclusions: wish pages, known sub-pages are NOT lobby.
-        4. OCR text check: if OCR finds lobby keywords even with low image score,
-           it may still be the lobby (event banners change layout but keywords remain).
-        """
+        """Confirm the selected home tab and the lobby's persistent controls."""
         current = frame if frame is not None else self.adb.screenshot(self.serial)
         best = self.recognize(current)[0]
 
@@ -957,21 +968,21 @@ class DailyAutomation:
             return False
 
         # Primary structural evidence supplied specifically for this purpose:
-        # all six top controls are present, HOME is selected, and the five
+        # the top navigation is present, HOME is selected, and the five
         # persistent lobby-side controls are simultaneously visible.  This is
         # independent of character, room background and dialogue text.
-        top_home, top_scores = self.top_navigation_home_selected(current)
+        top_home, _ = self.top_navigation_home_selected(current)
         if top_home and self.lobby_left_sidebar_visible(current):
             self.logger(
-                "大厅结构匹配：首页已选中、顶部六图标与左侧五图标完整"
+                "大厅结构匹配：首页已选中，顶部导航与左侧五图标已确认"
             )
             return True
 
         # Do not fall back to OCR or a whole-screen lobby snapshot here. Every
         # in-game sub-page retains words such as 首页/装备 and much of the same
         # background; those weak signals previously classified Familiar Love
-        # as lobby. The dedicated top-selected + six-icon + five-sidebar
-        # structure above is the authoritative lobby definition.
+        # as lobby. The dedicated navigation and sidebar structure above is
+        # the authoritative lobby definition.
         return False
 
     # ── Navigation helpers ────────────────────────────────────────────────
@@ -1150,6 +1161,14 @@ class DailyAutomation:
             )
         return landed
 
+    def _dismiss_shop_token_expiry_notice(self, frame: np.ndarray) -> np.ndarray:
+        self.logger("商店活动代币到期提示：点击确认")
+        self.tap_content(frame, *SHOP_TOKEN_EXPIRY_CONFIRM)
+        return self.wait_for_state(
+            lambda image: post_login_state(image) is PostLoginState.SHOP,
+            "关闭活动代币到期提示并返回商店总览",
+        )
+
     def post_login_to_lobby(self) -> np.ndarray:
         """Navigate from a post-login activity popup/landing page to the lobby.
 
@@ -1183,6 +1202,8 @@ class DailyAutomation:
         # Step 3: both landing routes now expose a safe HOME control.
         self.logger("点击首页按钮返回大厅")
         for i in range(5):
+            if shop_token_expiry_notice_visible(current):
+                current = self._dismiss_shop_token_expiry_notice(current)
             if self.is_lobby(current):
                 self.logger("已通过祈愿路线到达大厅")
                 self.save_account_lobby(current)
@@ -1242,6 +1263,9 @@ class DailyAutomation:
                 raise AutomationBlocked(
                     "仍处于账号登录/切换页面，已禁止执行公告或弹窗关闭动作"
                 )
+            if shop_token_expiry_notice_visible(current):
+                current = self._dismiss_shop_token_expiry_notice(current)
+                continue
             # Full announcement panels have a large cyan X in the upper-right
             # content corner. They are neither dimmed modals nor ordinary game
             # pages, so close this strong structure before OCR/fallback scans.
@@ -2958,8 +2982,10 @@ class DailyAutomation:
             lambda image: self.expedition_reward_overlay_visible(image)
             or self._presence_stamina_overflow_visible(image),
             "使魔探险领奖结果",
+            timeout=12.0,
+            recheck_at_timeout=True,
         )
-        self.capture(f"expedition-reward-{number}")
+        self.capture(f"expedition-reward-{number}", frame=current)
         for _ in range(2):
             if not self.expedition_reward_overlay_visible(current):
                 break
@@ -3099,6 +3125,9 @@ class DailyAutomation:
             shop = current
             for attempt in range(3):
                 before = self.adb.screenshot(self.serial)
+                if shop_token_expiry_notice_visible(before):
+                    shop = before
+                    break
                 self.tap_content(before, 0.742, 0.085)
                 time.sleep(1.2)
                 after = self.adb.screenshot(self.serial)
@@ -3110,34 +3139,7 @@ class DailyAutomation:
             else:
                 self.capture("BUG-open-shop-no-response")
                 raise AutomationBlocked("连续 3 次点击商店均无响应")
-            shop_reference_name = next(
-                name for name, mapped_state in DAILY_REFERENCE_STATES.items()
-                if mapped_state == DailyPage.SHOP_ROOT
-            )
-            shop_reference = content_crop(
-                self._load_template(self.reference_dir / shop_reference_name, "商店总页")
-            )
-            ref_height, ref_width = shop_reference.shape[:2]
-            broken_house_card = shop_reference[
-                round(ref_height * 0.18) : round(ref_height * 0.44),
-                round(ref_width * 0.72) : round(ref_width * 0.96),
-            ]
-            broken_house_match = locate_feature_template(
-                shop,
-                broken_house_card,
-                ratio_test=0.72,
-            )
-            if (
-                broken_house_match is None
-                or broken_house_match.inliers < 100
-                or broken_house_match.inlier_ratio < 0.75
-            ):
-                self.capture("BUG-shop-broken-house-card-missing")
-                raise AutomationBlocked("商店总页未可靠定位到崩坏屋入口")
-            x, y = broken_house_match.template_point(0.5, 0.5, broken_house_card.shape)
-            bounds = content_bounds(shop)
-            self.adb.tap(self.serial, bounds.x + x, bounds.y + y)
-            broken_house = self.wait_for_change(shop, "进入崩坏屋", threshold=0.030)
+            broken_house = self._enter_broken_house(shop)
 
             # 崩坏屋会持久化上次浏览的子页面（崩坏屋/共鸣屋/回收屋/
             # 万神屋）。无论当前落在哪一页，下一步都相同：直接点击
@@ -3237,6 +3239,49 @@ class DailyAutomation:
         )
         return settled
 
+    def _enter_broken_house(self, shop: np.ndarray) -> np.ndarray:
+        shop_reference = content_crop(
+            self._load_template(daily_asset(self.reference_dir, "shop_root"), "商店总页")
+        )
+        ref_height, ref_width = shop_reference.shape[:2]
+        card = shop_reference[
+            round(ref_height * 0.18) : round(ref_height * 0.44),
+            round(ref_width * 0.72) : round(ref_width * 0.96),
+        ]
+        current = shop
+        for attempt in range(2):
+            if shop_token_expiry_notice_visible(current):
+                current = self._dismiss_shop_token_expiry_notice(current)
+            match = locate_feature_template(current, card, ratio_test=0.72)
+            if match is None or match.inliers < 100 or match.inlier_ratio < 0.75:
+                if attempt == 0:
+                    self.capture("BUG-shop-broken-house-card-missing", frame=current)
+                    raise AutomationBlocked("商店总页未可靠定位到崩坏屋入口")
+                break
+            bounds = content_bounds(current)
+            x, y = match.template_point(0.5, 0.5, card.shape)
+            if not (0.70 <= x / bounds.width <= 0.94 and 0.18 <= y / bounds.height <= 0.46):
+                break
+            if attempt:
+                self.logger("进入崩坏屋：确认仍显示商店总览入口，重试一次")
+            self.adb.tap(self.serial, bounds.x + x, bounds.y + y)
+
+            # A loading frame can differ greatly from the shop while still
+            # having no sidebar button to click.
+            deadline = time.monotonic() + self.timeout_seconds
+            while True:
+                self.adb.raise_if_cancelled()
+                current = self.adb.screenshot(self.serial)
+                if self._resonance_tab_state(current) is not None:
+                    self.logger("进入崩坏屋：已验证共鸣屋侧栏入口")
+                    return current
+                if shop_token_expiry_notice_visible(current) or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.8)
+
+        self.capture("BUG-open-broken-house-unverified", frame=current)
+        raise AutomationBlocked("点击崩坏屋后未确认出现共鸣屋侧栏入口")
+
     def resonance_confirmation_visible(self, frame: np.ndarray) -> bool:
         """Verify the refresh modal without full-page classification.
 
@@ -3311,27 +3356,39 @@ class DailyAutomation:
         )
         return count if score >= 0.45 else None
 
-    def resonance_tab_selected(self, frame: np.ndarray) -> bool:
-        """Detect the selected Resonance-House tab, independent of item cards."""
-
-        selected_path = (
-            self.reference_dir
-            / "classification/basicStatus/商店系列页面/崩坏屋相关页面/共鸣屋_按钮选定状态.png"
-        )
-        unselected_path = (
-            self.reference_dir
-            / "classification/basicStatus/商店系列页面/崩坏屋相关页面/共鸣屋_按钮未选定状态.png"
-        )
-        selected = self._load_template(selected_path, "共鸣屋按钮选中状态")
-        match = locate_feature_template(frame, selected, ratio_test=0.72)
+    @staticmethod
+    def _locate_resonance_tab(frame: np.ndarray, template: np.ndarray) -> FeatureMatch | None:
+        match = locate_feature_template(frame, template, ratio_test=0.72)
         if match is None or match.inliers < 18 or match.inlier_ratio < 0.58:
-            return False
+            return None
+        bounds = content_bounds(frame)
+        x, y = match.template_point(0.5, 0.5, template.shape)
+        if 0.03 <= x / bounds.width <= 0.10 and 0.39 <= y / bounds.height <= 0.49:
+            return match
+        return None
 
-        # The text/icon features are intentionally almost identical in both
-        # states, so SIFT alone only locates the tab.  Rectify the located tab
-        # and then compare its colour appearance against both supplied state
-        # assets; the cyan selected background is the decisive evidence.
-        unselected = self._load_template(unselected_path, "共鸣屋按钮未选中状态")
+    def _resonance_tab_state(self, frame: np.ndarray) -> bool | None:
+        """Read the second sidebar button as selected, unselected or unconfirmed."""
+
+        sidebar = daily_asset(self.reference_dir, "resonance").parent
+        selected = self._load_template(sidebar / "共鸣屋_按钮选定状态.png", "共鸣屋按钮选中状态")
+        unselected = self._load_template(sidebar / "共鸣屋_按钮未选定状态.png", "共鸣屋按钮未选中状态")
+        search_box = (.012, .365, .120, .497)
+        scale = content_bounds(frame).height / 810
+        scales = (.78 * scale, 1.26 * scale)
+        selected_match = self._locate_scaled_colour_template(frame, selected, search_box, scales=scales)
+        unselected_match = self._locate_scaled_colour_template(frame, unselected, search_box, scales=scales)
+        selected_score = selected_match[2] if selected_match is not None else 0.0
+        unselected_score = unselected_match[2] if unselected_match is not None else 0.0
+        if max(selected_score, unselected_score) >= .80 and abs(selected_score - unselected_score) >= .07:
+            return selected_score > unselected_score
+
+        # Older 3:2 captures are reliably localized by their keypoints. Keep
+        # the existing alignment and colour comparison for those layouts.
+        match = self._locate_resonance_tab(frame, selected)
+        if match is None:
+            return None
+
         height, width = selected.shape[:2]
         rectified = cv2.warpPerspective(
             content_crop(frame),
@@ -3345,6 +3402,10 @@ class DailyAutomation:
         selected_distance = float(np.mean(np.abs(rectified_lab - selected_lab)))
         unselected_distance = float(np.mean(np.abs(rectified_lab - unselected_lab)))
         return selected_distance < unselected_distance
+
+    def resonance_tab_selected(self, frame: np.ndarray) -> bool:
+        """Verify selection before looking for the free-refresh control."""
+        return self._resonance_tab_state(frame) is True
 
     def guild_reward_claimable(self, frame: np.ndarray) -> bool:
         return self._guild_reward_state(frame) is True

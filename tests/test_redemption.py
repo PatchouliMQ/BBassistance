@@ -49,6 +49,56 @@ class RedemptionEntryTests(unittest.TestCase):
                 self.assertEqual(automation.tap_content.call_args_list, taps)
                 automation.adb.input_alphanumeric.assert_not_called()
 
+    def test_editor_ocr_recheck_gates_confirmation_and_single_submit(self):
+        for recheck in ("AB667", "ABGG7"):
+            with self.subTest(recheck=recheck):
+                page, ready, result = object(), object(), object()
+                editor = np.full((1080, 1920, 3), 255, dtype=np.uint8)
+                automation = Mock()
+
+                def read(frame, box):
+                    if box == (.10, .22, .90, .35):
+                        return "实物兑换兑换码兑换"
+                    if frame is editor and box == (.92, .90, .99, .995):
+                        return "确定"
+                    if frame is result and box == (.55, .665, .90, .75):
+                        return "兑换成功"
+                    return ""
+
+                frames = {
+                    "兑换码编辑栏": editor, "已输入的兑换码": editor,
+                    "兑换码编辑已确认": ready, "奖励兑换结果": result,
+                }
+
+                def wait(check, label, *, timeout):
+                    frame = frames[label]
+                    if check(frame):
+                        return frame
+                    raise AutomationBlocked(label)
+
+                automation._quick_battle_text.side_effect = read
+                automation.wait_for_state.side_effect = wait
+                automation.return_home_via_top_nav.return_value = result
+                ocr = Mock()
+                ocr.readtext.side_effect = [["ABGG7"], [recheck]]
+                with patch("bh2_assistant.redemption._get_ocr", return_value=ocr):
+                    if recheck == "AB667":
+                        self.assertIs(redeem_reward(automation, page, "AB667"), result)
+                    else:
+                        with self.assertRaisesRegex(AutomationBlocked, "已输入的兑换码"):
+                            redeem_reward(automation, page, "AB667")
+
+                taps = automation.tap_content.call_args_list
+                self.assertEqual(taps[0], call(page, .67, .795))
+                self.assertEqual(ocr.readtext.call_count, 2)
+                if recheck == "AB667":
+                    self.assertEqual(len(taps), 3)
+                    self.assertIs(taps[1].args[0], editor)
+                    self.assertEqual(taps[1].args[1:], (.95, .947))
+                    self.assertEqual(taps[2], call(ready, .825, .791))
+                else:
+                    self.assertEqual(len(taps), 1)
+
 
 class WeeklyRewardMailTests(unittest.TestCase):
     def setUp(self):

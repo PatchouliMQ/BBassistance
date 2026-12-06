@@ -1,7 +1,8 @@
-"""Seven-stage 精神同调. Raid completion is read from the game, never a run count."""
+"""精神同调 map recognition and account contribution checks."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import cached_property
 import re
 import time
 
@@ -28,6 +29,12 @@ SEVEN_STAGE_CENTERS = (
     (.176, .402), (.297, .256), (.311, .508), (.446, .619),
     (.562, .456), (.684, .312), (.818, .414),
 )
+# The three regular stages reuse alternating seven-stage slots. The boss is
+# above the middle regular stage, and has its own marker even when locked.
+THREE_STAGE_CENTERS = (
+    SEVEN_STAGE_CENTERS[1], SEVEN_STAGE_CENTERS[3], SEVEN_STAGE_CENTERS[5], (.429, .356),
+)
+_THREE_STAGE_REUSED_SLOTS = {2, 4, 6}
 
 
 def _white_raid_frames(hsv):
@@ -67,15 +74,39 @@ def _has_gold_frame(hsv, x: float, y: float) -> bool:
     )
 
 
-def raid_nodes(frame) -> tuple[RaidNode, ...]:
-    """Preserve seven-stage slot numbers even when some portrait frames are missing."""
-    hsv = cv2.cvtColor(content_crop(frame), cv2.COLOR_BGR2HSV)
-    white_frames = _white_raid_frames(hsv)
+def _has_silver_frame(hsv, x: float, y: float) -> bool:
+    """Confirm the silver crown and both sides of the wreath in a fixed slot."""
+    height, width = hsv.shape[:2]
+    left, right = (round(width * (x + offset / 1920)) for offset in (-140, 140))
+    top, bottom = (round(height * (y + offset / 1080)) for offset in (-152, 105))
+    region = hsv[top:bottom, left:right]
+    if not region.size:
+        return False
+    mask = cv2.inRange(region, (0, 0, 211), (179, 44, 255))
+    mask = cv2.resize(mask, (280, 257), interpolation=cv2.INTER_NEAREST)
+
+    # The crown sits above the portrait and the wreath extends past both
+    # edges of the ordinary white frame. The uppermost tip may be obscured.
+    crown = mask[26:61, 113:167]
+    left_leaves = mask[71:142, 18:47]
+    right_leaves = mask[71:142, 233:262]
+    if crown.mean() / 255 < .45 or min(left_leaves.mean(), right_leaves.mean()) / 255 < .20:
+        return False
+
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        frame_left, _, frame_width, frame_height = cv2.boundingRect(contour)
+        if 221 <= frame_width <= 280 and 184 <= frame_height <= 250 and abs(frame_left + frame_width / 2 - 140) <= 24:
+            return True
+    return False
+
+
+def _nodes_at_centers(hsv, white_frames, centers):
     nodes = []
-    anchors = 0
-    for number, (x, y) in enumerate(SEVEN_STAGE_CENTERS, start=1):
-        if _has_gold_frame(hsv, x, y):
-            anchors += 1
+    anchors = set()
+    for number, (x, y) in enumerate(centers, start=1):
+        if _has_gold_frame(hsv, x, y) or _has_silver_frame(hsv, x, y):
+            anchors.add(number)
             nodes.append(RaidNode(number, x, y, True, shared_complete=True))
             continue
         nearby = [
@@ -83,22 +114,69 @@ def raid_nodes(frame) -> tuple[RaidNode, ...]:
             if abs(px - x) < .028 and abs(py - y) < .048
         ]
         if len(nearby) == 1:
-            anchors += 1
+            anchors.add(number)
         nodes.append(RaidNode(number, x, y, nearby[0] if len(nearby) == 1 else None))
+    return tuple(nodes), anchors
 
-    if anchors >= 5:
-        return tuple(nodes)
-    if len(white_frames) == 4 and anchors < 4:
-        # Four-stage automation remains unsupported pending an actual map sample.
+
+def _three_stage_boss_progress_visible(hsv: np.ndarray) -> bool:
+    """Recognize the vertical synchronization meter beside the central portrait."""
+    height, width = hsv.shape[:2]
+    left, right = round(width * .474), round(width * .498)
+    top, bottom = round(height * .268), round(height * .449)
+    meter_area = hsv[top:bottom, left:right]
+    white = cv2.inRange(meter_area, (0, 0, 182), (179, 65, 255))
+    contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if not (
+            .481 <= (left + x + w / 2) / width <= .492
+            and .271 <= (top + y) / height <= .291
+            and .006 <= w / width <= .014
+            and .140 <= h / height <= .175
+        ):
+            continue
+        meter = white[y:y + h, x:x + w]
+        edge_width = max(1, round(w / 4))
+        if min(meter[:, :edge_width].mean(), meter[:, -edge_width:].mean()) >= .60 * 255:
+            return True
+    return False
+
+
+def raid_nodes(frame) -> tuple[RaidNode, ...]:
+    """Preserve fixed slot numbers even when some portrait frames are missing."""
+    hsv = cv2.cvtColor(content_crop(frame), cv2.COLOR_BGR2HSV)
+    white_frames = _white_raid_frames(hsv)
+    nodes, anchors = _nodes_at_centers(hsv, white_frames, SEVEN_STAGE_CENTERS)
+    if len(anchors) >= 5:
+        return nodes
+    if anchors <= _THREE_STAGE_REUSED_SLOTS:
+        short_nodes, short_anchors = _nodes_at_centers(hsv, white_frames, THREE_STAGE_CENTERS)
+        if 4 in short_anchors and len(short_anchors) >= 3:
+            boss = short_nodes[-1]
+            if boss.opened is not True and _three_stage_boss_progress_visible(hsv):
+                return (*short_nodes[:-1], replace(boss, opened=True))
+            return short_nodes
+    if len(white_frames) == 4 and len(anchors) < 4:
+        # Surface unidentified four-marker layouts without permitting actions.
         return tuple(RaidNode(i, *marker) for i, marker in enumerate(sorted(white_frames), 1))
     return ()
 
 
+def is_three_stage_raid(nodes: tuple[RaidNode, ...]) -> bool:
+    return tuple((node.x, node.y) for node in nodes) == THREE_STAGE_CENTERS
+
+
 def active_batch(nodes: tuple[RaidNode, ...]) -> tuple[int, ...]:
+    if is_three_stage_raid(nodes):
+        boss = nodes[-1]
+        if boss.opened is None or any(node.opened is False for node in nodes[:-1]):
+            raise AutomationBlocked("三关制团本的开放状态不明确")
+        return (4,) if boss.opened else (1, 2, 3)
     if len(nodes) == 4:
-        raise AutomationBlocked("当前为四关制团本，暂不支持，停止团本处理")
+        raise AutomationBlocked("识别到四个团本标记，但未确认三关制的关卡位置")
     if len(nodes) != 7:
-        raise AutomationBlocked(f"未确认七关制团本布局（识别到 {len(nodes)} 个关卡），停止")
+        raise AutomationBlocked(f"未确认团本布局（识别到 {len(nodes)} 个关卡），停止")
     batches = [
         batch for unlocked, batch in ((3, (1, 2, 3)), (6, (4, 5, 6)), (7, (7,)))
         if all(node.opened is None or node.opened == (node.number <= unlocked) for node in nodes)
@@ -125,8 +203,21 @@ class RaidAutomation(BonusAutomation):
     def words(self, frame, box):
         return self.daily._quick_battle_text(frame, box)
 
-    def wait(self, check, label, timeout=60):
-        return self._await_evidence(check, "团本：" + label, timeout=timeout)
+    def wait(self, check, label, timeout=60, *, skip_dialogue=False):
+        if not skip_dialogue:
+            return self._await_evidence(check, "团本：" + label, timeout=timeout)
+
+        def check_after_dialogue(frame):
+            current = self.handle_dialogue(frame)
+            result = check(current)
+            return (current, result) if result else None
+
+        _, ready = self._await_evidence(check_after_dialogue, "团本：" + label, timeout=timeout)
+        return ready
+
+    def _wait_for_battle_entry(self) -> np.ndarray:
+        frame, _ = self.wait(raid_battle_hud_visible, '进入战斗', timeout=30, skip_dialogue=True)
+        return frame
 
     def map_visible(self, frame):
         # A preparation or settlement overlay still shows the map underneath.
@@ -136,7 +227,7 @@ class RaidAutomation(BonusAutomation):
         hsv = cv2.cvtColor(back, cv2.COLOR_BGR2HSV)
         if cv2.inRange(hsv, (85, 110, 180), (110, 255, 255)).mean() / 255 < .25:
             return False
-        return "精神同调" in self.words(frame, (.81, .17, .99, .28)) and len(raid_nodes(frame)) in (4, 7)
+        return "精神同调" in self.words(frame, (.81, .17, .99, .28)) and bool(raid_nodes(frame))
 
     def preparation(self, frame):
         title = self.words(frame, (.47, .16, .70, .24))
@@ -151,6 +242,7 @@ class RaidAutomation(BonusAutomation):
         return "complete" if completed else "short" if short else "ready" if assist else None
 
     def enter(self, frame):
+        frame = self.handle_dialogue(frame)
         if self.map_visible(frame):
             return frame
         home = self.daily.normalize_to_home(frame)
@@ -200,7 +292,7 @@ class RaidAutomation(BonusAutomation):
         if gold < .2 or '进入' not in self.words(current, (.80,.85,.94,.96)):
             raise AutomationBlocked("精神同调未开放或入口不可用，停止团本")
         self.daily.tap_content(current, .865, .90)
-        current, _ = self.wait(self.map_visible, '关卡地图')
+        current, _ = self.wait(self.map_visible, '关卡地图', skip_dialogue=True)
         return current
 
     def verify_equipment(self, overview):
@@ -254,9 +346,15 @@ class RaidAutomation(BonusAutomation):
             else:
                 self.logger("团本：已确认全自动套，采用等待及单次左转模式")
             self.daily.tap_content(overview,.049,.202)
-            frame,_ = self.wait(self.preparation,'返回团本备战')
+            frame,_ = self.wait(self.preparation, '返回团本备战', skip_dialogue=True)
             self._loadout_checked=True
         return frame
+
+    @staticmethod
+    def _stage_label(stage_count, number):
+        if stage_count == 4:
+            return '3-首领' if number == 4 else f'3-{number}'
+        return f'{stage_count}-{number}'
 
     def run(self, frame, *, max_stage_attempts=40, tail_wait_seconds=RAID_TAIL_WAIT_DEFAULT):
         current=self.enter(frame)
@@ -264,79 +362,108 @@ class RaidAutomation(BonusAutomation):
         shared_complete = set()
         logged_unknown = set()
         attempts={}
+        stage_count = None
         while True:
             self.adb.raise_if_cancelled()
             nodes=raid_nodes(current)
             batch=active_batch(nodes)
+            if stage_count is None:
+                stage_count = len(nodes)
+                layout = "三关加首领" if stage_count == 4 else f"{stage_count} 关制"
+                self.logger(f"团本：已识别{layout}地图")
+            elif len(nodes) != stage_count:
+                raise AutomationBlocked("返回团本地图后关卡布局发生变化，停止本轮")
             for node in nodes:
                 if node.number in batch and node.shared_complete and node.number not in shared_complete:
                     shared_complete.add(node.number)
-                    self.logger(f"团本：7-{node.number} 金框，社团同步率已达 100%，跳过")
+                    stage = self._stage_label(stage_count, node.number)
+                    self.logger(f"团本：{stage} 已识别通关花环，社团同步率已达 100%，跳过")
             resolved = completed | shared_complete
             pending = [nodes[number - 1] for number in batch if number not in resolved]
             unknown = [node.number for node in pending if node.opened is None]
             for number in unknown:
                 if number not in logged_unknown:
                     logged_unknown.add(number)
-                    self.logger(f"团本：7-{number} 外框未确认，继续检查后续固定位置")
+                    stage = self._stage_label(stage_count, number)
+                    self.logger(f"团本：{stage} 外框未确认，继续检查后续固定位置")
             remaining = [node for node in pending if node.opened is True]
             if not remaining:
                 if unknown:
                     self.daily.capture("BUG-raid-unconfirmed-nodes")
-                    missing = "、".join(f"7-{number}" for number in unknown)
+                    missing = "、".join(self._stage_label(stage_count, number) for number in unknown)
                     raise AutomationBlocked(f"其余可确认关卡已处理，仍未确认 {missing} 的状态")
                 if any(number in shared_complete for number in batch):
                     return f"当前开放批次 {batch} 已处理，各关达到个人贡献上限或社团同步率 100%"
                 return f"当前开放批次 {batch} 的账号贡献已达到上限"
             node = remaining[0]
             number = node.number
-            self.logger(f"团本：检查 7-{number}，当前开放批次 {batch}")
+            stage = self._stage_label(stage_count, number)
+            self.logger(f"团本：检查 {stage}，当前开放批次 {batch}")
             self.daily.tap_content(current,node.x,node.y)
-            ready,status=self.wait(self.preparation,f'7-{number} 备战')
+            ready, status = self.wait(self.preparation, f'{stage} 备战', skip_dialogue=True)
             if status in ('complete', 'shared_complete'):
                 if status == 'shared_complete':
                     shared_complete.add(number)
-                    self.logger(f"团本：7-{number} 备战页确认社团同步率已达 100%")
+                    self.logger(f"团本：{stage} 备战页确认社团同步率已达 100%")
                 else:
                     completed.add(number)
                 label = 'shared-complete' if status == 'shared_complete' else 'contribution-complete'
-                self.daily.capture(f'raid-7-{number}-{label}')
+                self.daily.capture(f'raid-{stage}-{label}')
                 self.daily.tap_content(ready,.044,.192)
-                current,_=self.wait(self.map_visible,'返回地图并重新检查开放批次')
+                current, _ = self.wait(self.map_visible, '返回地图并重新检查开放批次', skip_dialogue=True)
                 continue
             if status=='short':
-                raise AutomationBlocked(f"7-{number} 体力不足，停止后续团本")
+                raise AutomationBlocked(f"{stage} 体力不足，停止后续团本")
             ready=self.prepare_loadout(ready)
             if self.preparation(ready) != 'ready':
-                raise AutomationBlocked(f"7-{number} 装备核验后不再处于可挑战状态，停止团本")
+                raise AutomationBlocked(f"{stage} 装备核验后不再处于可挑战状态，停止团本")
             attempts[number]=attempts.get(number,0)+1
             if attempts[number]>max_stage_attempts:
-                raise AutomationBlocked(f"7-{number} 连续 {max_stage_attempts} 次仍未确认贡献上限，停止检查")
+                raise AutomationBlocked(f"{stage} 连续 {max_stage_attempts} 次仍未确认贡献上限，停止检查")
             battle=self._select_backup_and_start(ready)
             RaidCombatController(self.daily, dialogue=self.handle_dialogue, full_auto=self.full_auto).run(
                 battle, tail_wait_seconds=tail_wait_seconds,
             )
-            current=self.finish_battle(number)
+            current=self.finish_battle(number, stage_count=stage_count)
+
+    @cached_property
+    def _story_skip_template(self):
+        return self.daily._load_template(
+            self.daily.reference_dir / 'extra-tuanben/equipment/story-skip.png', '剧情跳过',
+        )
 
     def story_skip_visible(self, frame):
-        template=self.daily._load_template(self.daily.reference_dir / 'extra-tuanben/equipment/story-skip.png', '剧情跳过')
-        scale=content_crop(frame).shape[1]/1920
-        match=self.daily._locate_scaled_colour_template(frame,template,(.84,.055,.97,.16),scales=(scale,scale))
-        return match is not None and match[2]>=.94
+        scale = content_crop(frame).shape[1] / 1920
+        match = self.daily._locate_scaled_colour_template(
+            frame, self._story_skip_template, (.84, .055, .97, .16), scales=(scale, scale),
+        )
+        return match is not None and match[2] >= .94
+
+    def story_confirmation_visible(self, frame):
+        # Check the blue confirmation button before running OCR on a combat frame.
+        content = content_crop(frame)
+        height, width = content.shape[:2]
+        button = content[round(.575 * height):round(.645 * height), round(.32 * width):round(.47 * width)]
+        hsv = cv2.cvtColor(button, cv2.COLOR_BGR2HSV)
+        if cv2.inRange(hsv, (72, 100, 150), (106, 255, 255)).mean() / 255 < .45:
+            return False
+        prompt = self.words(frame, (.38, .31, .62, .39))
+        return '跳过' in prompt and '剧情' in prompt
 
     def handle_dialogue(self, frame):
         """Skip only evidenced story overlays; preserve the caller combat phase."""
         for _ in range(8):
             self.adb.raise_if_cancelled()
-            prompt = self.words(frame, (.38,.31,.62,.39))
-            if '跳过' in prompt and '剧情' in prompt:
-                self.daily.tap_content(frame,.402,.610)
+            if self.story_confirmation_visible(frame):
+                self.daily.tap_content(frame, .402, .610)
+                self.logger('团本：确认跳过剧情')
             elif self.story_skip_visible(frame):
-                self.daily.tap_content(frame,.905,.108)
+                self.daily.tap_content(frame, .905, .108)
+                self.logger('团本：检测到剧情，点击跳过')
             else:
                 return frame
             self._paced_pause(1)
-            frame=self.adb.screenshot(self.serial)
+            frame = self.adb.screenshot(self.serial)
         raise AutomationBlocked('团本剧情跳过后仍未关闭，停止输入')
 
     def defeat_screen(self, frame):
@@ -378,8 +505,9 @@ class RaidAutomation(BonusAutomation):
         self.daily.tap_content(frame, *point)
         self.logger('团本：已确认退出，等待结算或返回地图')
 
-    def finish_battle(self, number):
+    def finish_battle(self, number, *, stage_count=7):
         """Close an evidenced raid settlement, then read map/preparation again."""
+        stage = self._stage_label(stage_count, number)
         deadline=time.monotonic()+60
         settled=False
         exited_defeat = False
@@ -387,8 +515,8 @@ class RaidAutomation(BonusAutomation):
             self.adb.raise_if_cancelled()
             current=self.handle_dialogue(self.adb.screenshot(self.serial))
             if raid_battle_hud_visible(current):
-                self.daily.capture(f'BUG-raid-7-{number}-still-in-battle')
-                raise AutomationBlocked(f"7-{number} 仍处于战斗界面，尚未进入结算；已停止输入")
+                self.daily.capture(f'BUG-raid-{stage}-still-in-battle')
+                raise AutomationBlocked(f"{stage} 仍处于战斗界面，尚未进入结算；已停止输入")
             defeat = self.defeat_screen(current)
             if defeat:
                 if not exited_defeat:
@@ -402,22 +530,24 @@ class RaidAutomation(BonusAutomation):
                 self.daily.tap_content(current,*upgrade)
                 self._paced_pause(1)
                 continue
-            if (settled or exited_defeat) and self.map_visible(current):
+            if self.map_visible(current):
                 if exited_defeat:
                     self.logger('团本：死亡退出后已回到地图，重新检查关卡进度')
+                elif not settled:
+                    self.logger(f'团本：{stage} 已回到地图，重新检查关卡进度')
                 return current
             if (settled or exited_defeat) and self.preparation(current):
                 self.daily.tap_content(current,.044,.192)
-                return self.wait(self.map_visible,'结算后返回地图')[0]
+                return self.wait(self.map_visible, '结算后返回地图', skip_dialogue=True)[0]
             words=self.words(current,(.43,.15,.96,.77))
             controls=_ocr_region(current,(.42,.76,.95,.97))
             confirm=next(((x,y) for t,s,x,y in controls if t=='确定' and s>.5),None)
             if confirm and ('结算' in words or '同步率' in words or '战斗评价' in words):
-                self.daily.capture(f'raid-7-{number}-settlement')
+                self.daily.capture(f'raid-{stage}-settlement')
                 self.daily.tap_content(current,*confirm)
                 settled=True
                 self._paced_pause(2)
                 continue
             self._paced_pause(1)
-        self.daily.capture(f'BUG-raid-7-{number}-settlement')
+        self.daily.capture(f'BUG-raid-{stage}-settlement')
         raise AutomationBlocked("未确认团本结算及返回地图，停止输入")

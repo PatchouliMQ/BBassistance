@@ -3,6 +3,7 @@ from __future__ import annotations
 import concurrent.futures
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -68,6 +69,12 @@ def parse_devices(output: str) -> list[str]:
         if len(fields) >= 2 and fields[1] == "device":
             devices.append(fields[0])
     return devices
+
+
+def activity_package(activity: str) -> str:
+    """Extract the package from Android's foreground activity component."""
+    component = re.search(r"(?:^|[\s{])([\w.]+)/[^\s}]+", activity)
+    return component.group(1) if component else ""
 
 
 def is_successful_adb_connect(output: str) -> bool:

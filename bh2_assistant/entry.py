@@ -20,6 +20,7 @@ UPDATE_DIR = "001ref-game_launching&updating"
 POPUP_DIR = "003ref-after_login"
 LOBBY_DIR = "004ref-to_lobby"
 NAV_REFERENCE = "AFTER_LOGIN_DAILY_SIGN_IN_POPUP_full.png"
+SHOP_TOKEN_EXPIRY_CONFIRM = (.50, .699)
 
 
 class LoginState(str, Enum):
@@ -352,9 +353,25 @@ class PostLoginState(str, Enum):
     PRAY = "PRAY_MAIN"
     SHOP_GIFT = "SHOP_HOUMEI"
     SHOP_GIFT_NOTICE = "SHOP_HOUMEI_ACTIVITY_REWARD_NOTICE"
+    SHOP_TOKEN_EXPIRY = "SHOP_TOKEN_EXPIRY_NOTICE"
     SHOP = "SHOP_MAIN"
     LOBBY = "MAIN_LOBBY"
     UNKNOWN = "AFTER_LOGIN_UNKNOWN"
+
+
+def shop_token_expiry_notice_visible(frame: np.ndarray) -> bool:
+    """Recognize the shop reminder from its heading and confirm button."""
+    sample = EntryFrame(frame)
+    heading_box = (.335, .247, .675, .332)
+    button_box = (.453, .668, .547, .731)
+    heading = cv2.cvtColor(_slice(sample.image, heading_box), cv2.COLOR_BGR2HSV)
+    button = cv2.cvtColor(_slice(sample.image, button_box), cv2.COLOR_BGR2HSV)
+    white = cv2.inRange(heading, (0, 0, 215), (179, 45, 255)).mean() / 255
+    cyan = cv2.inRange(button, (85, 100, 150), (110, 255, 255)).mean() / 255
+    if white < .65 or cyan < .55:
+        return False
+    title = sample.words(heading_box)
+    return "活动代币" in title and "即将销毁" in title and sample.words(button_box) == "确认"
 
 
 def post_login_state(frame: np.ndarray, *, use_ocr: bool = True) -> PostLoginState:
@@ -421,6 +438,8 @@ def post_login_state(frame: np.ndarray, *, use_ocr: bool = True) -> PostLoginSta
         DailyAutomation.lobby_left_sidebar_visible(frame)
     ):
         return PostLoginState.LOBBY
+    if use_ocr and shop_token_expiry_notice_visible(frame):
+        return PostLoginState.SHOP_TOKEN_EXPIRY
     shop = "basicStatus/商店系列页面/商店总览页面.png"
     # The reference is 3:2. On 16:9 the same controls occupy less of the
     # width while keeping their height in game-content coordinates.
@@ -463,6 +482,7 @@ class PostLoginFlow:
         PostLoginState.PRAY: (.16, .048),
         PostLoginState.SHOP_GIFT: (.512, .075),
         PostLoginState.SHOP_GIFT_NOTICE: (.50, .668),
+        PostLoginState.SHOP_TOKEN_EXPIRY: SHOP_TOKEN_EXPIRY_CONFIRM,
         PostLoginState.SHOP: (.512, .075),
     }
 
@@ -486,9 +506,10 @@ class PostLoginFlow:
             kind.ANNOUNCEMENT: (kind.LOBBY,),
             kind.PRAY_NOTICE: (kind.PRAY,),
             kind.PRAY_CHOOSE: (kind.PRAY,),
-            kind.PRAY: (kind.SHOP, kind.LOBBY),
+            kind.PRAY: (kind.SHOP_TOKEN_EXPIRY, kind.SHOP, kind.LOBBY),
             kind.SHOP_GIFT: (kind.LOBBY,),
             kind.SHOP_GIFT_NOTICE: (kind.SHOP_GIFT,),
+            kind.SHOP_TOKEN_EXPIRY: (kind.SHOP,),
             kind.SHOP: (kind.LOBBY,),
         }
         if state in exact:

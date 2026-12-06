@@ -15,11 +15,6 @@ from .adb import AdbClient
 from .screen import content_bounds, content_crop
 
 
-LINUX_KEYCODE_S = 31
-LINUX_KEYCODE_D = 32
-LINUX_KEYCODE_K = 37
-
-
 class CombatObservation(str, Enum):
     CONTINUE = "continue"
     SUCCESS = "success"
@@ -29,12 +24,7 @@ class CombatObservation(str, Enum):
 
 @dataclass(frozen=True)
 class CombatConfig:
-    input_device: str = "/dev/input/event4"
-    move_keycode: int = LINUX_KEYCODE_D
-    down_keycode: int = LINUX_KEYCODE_S
-    attack_point: tuple[float, float] = (0.910, 0.880)
-    attack_window_seconds: float = 2.8
-    down_pulse_seconds: float = 0.2
+    move_window_seconds: float = 2.8
     observation_buffer_seconds: float = 1.0
     max_cycles: int = 30
     max_attempts: int = 2
@@ -152,7 +142,7 @@ def observe_combat_frame(frame: np.ndarray) -> CombatObservation:
 
 
 class CombatController:
-    """Hold right continuously while attacking and pulsing down periodically."""
+    """Move right in bursts, pausing between gestures to observe the game."""
 
     def __init__(
         self,
@@ -168,82 +158,41 @@ class CombatController:
 
     def run(
         self,
-        initial_frame: np.ndarray,
         observe: Callable[[int], CombatObservation],
     ) -> CombatRunResult:
-        bounds = content_bounds(initial_frame)
-        attack = bounds.point(*self.config.attack_point)
         started = time.monotonic()
         cycles = 0
         observation = CombatObservation.CONTINUE
 
-        device = self.config.input_device
         host_keyboard = type(self.adb) is AdbClient and self._focus_mumu_window()
-        if host_keyboard:
-            self._host_key(0x44, True)  # D
-            self._host_key(0x4B, True)  # K
-        else:
-            self.adb.raw_key_event(self.serial, self.config.move_keycode, True, device)
-        down_pressed = False
-        move_pressed = host_keyboard
-        attack_pressed = host_keyboard
-        try:
-            for cycles in range(1, self.config.max_cycles + 1):
-                if not host_keyboard:
-                    self.adb.swipe(
-                        self.serial,
-                        attack[0], attack[1], attack[0], attack[1],
-                        round(self.config.attack_window_seconds * 1000),
-                    )
-                else:
-                    time.sleep(self.config.attack_window_seconds)
+        if not host_keyboard:
+            self.adb.raise_if_cancelled()
+            frame = self.adb.screenshot(self.serial)
+            if not battle_hud_visible(frame):
+                return CombatRunResult(CombatObservation.STOP, 0, time.monotonic() - started)
+            bounds = content_bounds(frame)
+            joystick_start = bounds.point(0.132, 0.775)
+            joystick_right = bounds.point(0.205, 0.775)
+            duration_ms = round(self.config.move_window_seconds * 1000)
+            self.logger("战斗控制使用屏幕摇杆向右移动")
 
-                # Keep D held, briefly add S and release K as requested.
-                if host_keyboard:
-                    self._host_key(0x4B, False)
-                    attack_pressed = False
-                    self._host_key(0x53, True)
-                else:
-                    self.adb.raw_key_event(self.serial, self.config.down_keycode, True, device)
-                down_pressed = True
-                time.sleep(self.config.down_pulse_seconds)
-                if host_keyboard:
-                    self._host_key(0x53, False)
-                    # Give the game a quiet observation window between
-                    # cycles. A held gameplay key can otherwise be consumed
-                    # by the activity page immediately after the clear
-                    # animation and accidentally turn the page.
-                    self._host_key(0x44, False)
-                    move_pressed = False
-                    attack_pressed = False
-                else:
-                    self.adb.raw_key_event(self.serial, self.config.down_keycode, False, device)
-                down_pressed = False
-
-                time.sleep(self.config.observation_buffer_seconds)
-                observation = observe(cycles)
-                self.logger(f"战斗控制第 {cycles} 周期：{observation.value}")
-                if observation is not CombatObservation.CONTINUE:
-                    break
-                if host_keyboard:
-                    self._host_key(0x44, True)
-                    move_pressed = True
-                    self._host_key(0x4B, True)
-                    attack_pressed = True
-        finally:
-            # Release every key even when screenshot recognition or ADB fails.
-            if down_pressed:
-                if host_keyboard:
-                    self._host_key(0x53, False)
-                else:
-                    self.adb.raw_key_event(self.serial, self.config.down_keycode, False, device)
+        for cycles in range(1, self.config.max_cycles + 1):
+            self.adb.raise_if_cancelled()
             if host_keyboard:
-                if attack_pressed:
-                    self._host_key(0x4B, False)
-                if move_pressed:
+                try:
+                    self._host_key(0x44, True)  # D
+                    time.sleep(self.config.move_window_seconds)
+                finally:
                     self._host_key(0x44, False)
             else:
-                self.adb.raw_key_event(self.serial, self.config.move_keycode, False, device)
+                self.adb.swipe(self.serial, *joystick_start, *joystick_right, duration_ms)
+
+            # A held key can accidentally turn the activity page after a clear.
+            time.sleep(self.config.observation_buffer_seconds)
+            observation = observe(cycles)
+            self.logger(f"战斗控制第 {cycles} 周期：{observation.value}")
+            if observation is not CombatObservation.CONTINUE:
+                break
 
         return CombatRunResult(observation, cycles, time.monotonic() - started)
 
@@ -260,16 +209,9 @@ class CombatController:
         if os.name != "nt":
             return
 
-        # Set-1 scan codes for D/K/S. MapVirtualKey is retained as a guarded
-        # fallback if a future mapped key is added to CombatConfig.
-        scan_code = {
-            0x44: 0x20,  # D
-            0x4B: 0x25,  # K
-            0x53: 0x1F,  # S
-        }.get(vk_code)
         user32 = ctypes.windll.user32
-        if scan_code is None:
-            scan_code = int(user32.MapVirtualKeyW(vk_code, 0))
+        # D uses its Set-1 scan code; other callers use the Win32 mapping.
+        scan_code = 0x20 if vk_code == 0x44 else int(user32.MapVirtualKeyW(vk_code, 0))
         if not scan_code:
             raise OSError(f"无法把虚拟键 0x{vk_code:02X} 转换为扫描码")
 
@@ -328,7 +270,7 @@ class CombatController:
 
     @staticmethod
     def _focus_mumu_window() -> bool:
-        """Focus MuMu so its configured D/K/S mapping receives host keys."""
+        """Focus MuMu so its keyboard mapping receives host keys."""
 
         if os.name != "nt":
             return False

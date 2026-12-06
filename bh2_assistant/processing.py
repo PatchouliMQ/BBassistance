@@ -14,9 +14,10 @@ from .accounts import (
     AccountStore,
     LoginAccountAutomation,
 )
-from .adb import AdbCancelled, AdbClient
+from .adb import AdbCancelled, AdbClient, activity_package
 from .entry import LoginState, login_state, login_switch_entry_visible
 from .processing_history import ProcessingHistory, game_day
+from .recovery import BILIBILI_GAME_PACKAGE
 from .workflow import DailyRunOutcome
 
 
@@ -120,6 +121,8 @@ class AccountDailyCoordinator:
             self.adb.raise_if_cancelled()
             entry = LoginState.UNKNOWN
             if not attempted:
+                if activity_package(self.adb.current_activity(self.serial)) == BILIBILI_GAME_PACKAGE:
+                    raise AccountError("B 服仅支持单账号 · 当前登录。处理已登记的账号时，请先切换到官服")
                 frame = self.adb.screenshot(self.serial)
                 entry = login_state(frame)
                 if entry is LoginState.UNKNOWN and login_switch_entry_visible(frame):

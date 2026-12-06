@@ -3,6 +3,9 @@
 import re
 from string import ascii_letters, digits
 
+import cv2
+import numpy as np
+
 from .daily import AutomationBlocked, DailyTaskId, TaskStatus, _get_ocr
 from .redemption_settings import normalize_redemption_code
 from .screen import content_crop
@@ -26,6 +29,25 @@ def redemption_result(message: str) -> tuple[TaskStatus, str] | None:
     if re.search(r"(?:已(?:经)?(?:兑换|领取|(?:被)?使用)|重复兑换|不可重复)", message):
         return TaskStatus.COMPLETED, _ALREADY_REDEEMED
     return None
+
+
+def _redemption_input_matches(frame, code: str) -> bool:
+    content = content_crop(frame)
+    height, width = content.shape[:2]
+    region = content[round(.925 * height):round(.987 * height), round(.005 * width):round(.70 * width)]
+    read = _get_ocr().readtext
+    options = dict(allowlist=ascii_letters + digits, detail=0)
+    if read(region, **options) == [code]:
+        return True
+
+    # Thinning the dark strokes gives OCR a clearer gap on digit 6, which
+    # EasyOCR can otherwise read as G in the native input bar.
+    gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+    if height != 1080:
+        scale = 1080 / height
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+    thinner = cv2.dilate(gray, np.ones((2, 2), dtype=np.uint8))
+    return read(thinner, **options) == [code]
 
 
 def _weekly_mail_position(frame):
@@ -136,13 +158,9 @@ def redeem_reward(automation, frame, value: str):
         automation.adb.keyevent(automation.serial, 67)
     automation.adb.input_alphanumeric(automation.serial, code)
 
-    def verified_input(candidate):
-        content = content_crop(candidate)
-        height, width = content.shape[:2]
-        region = content[round(.925 * height):round(.985 * height), round(.004 * width):round(.70 * width)]
-        return _get_ocr().readtext(region, allowlist=ascii_letters + digits, detail=0) == [code]
-
-    editor = automation.wait_for_state(verified_input, "已输入的兑换码", timeout=8)
+    editor = automation.wait_for_state(
+        lambda candidate: _redemption_input_matches(candidate, code), "已输入的兑换码", timeout=8,
+    )
     automation.tap_content(editor, .95, .947)
     ready = automation.wait_for_state(
         lambda candidate: not editor_visible(candidate) and redemption_page(candidate),

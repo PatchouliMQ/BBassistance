@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from functools import lru_cache
-from string import ascii_letters, digits
+from functools import cached_property, lru_cache
+from string import ascii_letters, ascii_uppercase, digits
 import time
 from typing import Callable
 import unicodedata
@@ -68,6 +68,11 @@ ACTIVITY_MAP_PAGES = {
     BonusPage.ACTIVITY_SECOND, BonusPage.ACTIVITY_SECOND_LOCKED,
 }
 
+ACTIVITY_MAP_REFERENCES = (
+    "005/stamina-map-01-prerequisites.png",
+    "005/stamina-map-02-bonus-unlocked.png",
+)
+
 
 @dataclass(frozen=True)
 class LoadoutRow:
@@ -107,7 +112,9 @@ def _compact(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", str(text)).split())
 
 
-def _ocr_region(frame: np.ndarray, bounds: tuple[float, float, float, float]) -> list[tuple[str, float, float, float]]:
+def _ocr_region(
+    frame: np.ndarray, bounds: tuple[float, float, float, float], *, allowlist: str | None = None,
+) -> list[tuple[str, float, float, float]]:
     """Read a bounded UI area and return text with content-relative centres."""
     content = content_crop(frame)
     height, width = content.shape[:2]
@@ -124,7 +131,7 @@ def _ocr_region(frame: np.ndarray, bounds: tuple[float, float, float, float]) ->
             (x1 + sum(point[0] for point in box) / len(box) / scale) / width,
             (y1 + sum(point[1] for point in box) / len(box) / scale) / height,
         )
-        for box, raw, confidence in _get_ocr().readtext(crop, detail=1)
+        for box, raw, confidence in _get_ocr().readtext(crop, detail=1, allowlist=allowlist)
         if box
     ]
 
@@ -293,7 +300,7 @@ class BonusAutomation:
                     break
         return (title, int(cost[1]), "补充体力" in text) if title else None
 
-    def _await_evidence(self, check, label: str, timeout: float = 14.0):
+    def _await_evidence(self, check, label: str, timeout: float = 14.0, *, capture_timeout: bool = True):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             self._paced_pause(0.55)
@@ -301,7 +308,8 @@ class BonusAutomation:
             result = check(frame)
             if result:
                 return frame, result
-        self.daily.capture(f"BUG-bonus-{label}")
+        if capture_timeout:
+            self.daily.capture(f"BUG-bonus-{label}")
         raise AutomationBlocked(f"BONUS 等待「{label}」超时，缺少明确识别证据")
 
     def _read_loadout_rows(
@@ -547,7 +555,7 @@ class BonusAutomation:
         return overview
 
     def _await_current_prep(
-        self, frame: np.ndarray | None, title: str,
+        self, frame: np.ndarray | None, title: str, *, capture_timeout: bool = True,
     ) -> tuple[np.ndarray, tuple[str, int, bool]]:
         def matched(candidate: np.ndarray):
             details = self._ready_details(candidate)
@@ -555,7 +563,7 @@ class BonusAutomation:
 
         if frame is not None and (details := matched(frame)) is not None:
             return frame, details
-        return self._await_evidence(matched, f"{title} 备战页")
+        return self._await_evidence(matched, f"{title} 备战页", capture_timeout=capture_timeout)
 
     def _apply_double_ticket(
         self, frame: np.ndarray, cost: int,
@@ -741,6 +749,48 @@ class BonusAutomation:
         match = locate_feature_template(frame, template, ratio_test=0.72)
         return bool(match is not None and match.inliers >= minimum_inliers)
 
+    @staticmethod
+    def _activity_page_digits_mask(content: np.ndarray, bounds: tuple[float, float, float, float]) -> np.ndarray:
+        height, width = content.shape[:2]
+        left, top, right, bottom = [round(ratio * length) for ratio, length in zip(bounds, (width, height, width, height))]
+        region = content[top:bottom, left:right]
+        if not region.size:
+            return np.empty(region.shape[:2], dtype=np.uint8)
+        return cv2.inRange(cv2.cvtColor(region, cv2.COLOR_BGR2HSV), (80, 135, 145), (110, 255, 255))
+
+    @cached_property
+    def _activity_page_digit_templates(self) -> tuple[np.ndarray, ...]:
+        return tuple(
+            self._activity_page_digits_mask(
+                content_crop(self.recognizer.load_reference(reference)), (.469, .901, .529, .946),
+            )
+            for reference in ACTIVITY_MAP_REFERENCES
+        )
+
+    def _activity_page_number(self, frame: np.ndarray) -> int | None:
+        """Compare both page numbers using only the blue digits and slash."""
+        content = content_crop(frame)
+        target = self._activity_page_digits_mask(content, (.445, .883, .555, .963))
+        scale = content.shape[0] / 1080
+        scores = []
+        for template in self._activity_page_digit_templates:
+            width, height = (round(length * scale) for length in template.shape[::-1])
+            if not (1 <= height <= target.shape[0] and 1 <= width <= target.shape[1]):
+                return None
+            resized = cv2.resize(template, (width, height), interpolation=cv2.INTER_NEAREST)
+            scores.append(float(cv2.matchTemplate(target, resized, cv2.TM_CCOEFF_NORMED).max()))
+        first, second = scores
+        if max(first, second) < .85 or abs(first - second) < .08:
+            return None
+
+        # The map's footer controls distinguish this pager from other screens.
+        reference = ACTIVITY_MAP_REFERENCES[0]
+        if not all(self._control_visible(frame, reference, box, threshold=.74) for box in (
+            (.802, .885, .877, .951), (.905, .885, .982, .951),
+        )):
+            return None
+        return 1 if first > second else 2
+
     def _activity_page_feature_state(self, frame: np.ndarray) -> BonusPage | None:
         """Recognize event pagination independently of changing event artwork."""
 
@@ -748,37 +798,40 @@ class BonusAutomation:
         content = content_crop(frame)
         height, width = content.shape[:2]
 
-        footer_text = "".join(item[0] for item in _ocr_region(frame, (0.45, 0.875, 0.55, 0.967)))
-        bonus_label = self._control_visible(
-            frame, "005/stamina-map-02-bonus-unlocked.png", (0.138, 0.341, 0.229, 0.389),
-            threshold=0.62,
-        )
-        locked_marker = self._second_page_locked_feature_visible(frame)
-        second_marker = "2/2" in footer_text or "212" in footer_text or "2』2" in footer_text or locked_marker
+        page_number = self._activity_page_number(frame)
+        if page_number == 1:
+            return BonusPage.ACTIVITY_FIRST
+        footer_text = "" if page_number else "".join(item[0] for item in _ocr_region(frame, (.45, .875, .55, .967)))
+        locked_marker = page_number is None and self._second_page_locked_feature_visible(frame)
+        second_marker = page_number == 2 or any(label in footer_text for label in ("2/2", "212", "2』2")) or locked_marker
         if second_marker:
-            if bonus_label:
-                return BonusPage.ACTIVITY_SECOND
-            card_center = self._bonus_card_frame_center(frame)
-            if card_center is not None and card_center[0] < 0.205:
-                return BonusPage.ACTIVITY_SECOND
             body = content[
                 round(height * 0.22) : round(height * 0.82),
                 round(width * 0.08) : round(width * 0.92),
             ]
             value = cv2.cvtColor(body, cv2.COLOR_BGR2HSV)[:, :, 2]
-            # Locked pages carry an almost total black mask (observed dark
-            # ratio about 98%); unlocked pages remain normally lit (about 5%).
-            dark_ratio = float((value < 70).mean())
-            title = "".join(item[0] for item in _ocr_region(frame, (0.34, 0.49, 0.68, 0.64)))
-            if dark_ratio >= 0.70 and (title or locked_marker):
-                return BonusPage.ACTIVITY_SECOND_LOCKED
-            return None
+            if (value < 70).mean() >= .70:
+                title = _ocr_region(frame, (.34, .49, .68, .64))
+                if title or locked_marker or self._second_page_locked_feature_visible(frame):
+                    return BonusPage.ACTIVITY_SECOND_LOCKED
+                return None
+            if page_number == 2:
+                return BonusPage.ACTIVITY_SECOND
+
+        bonus_label = self._control_visible(
+            frame, ACTIVITY_MAP_REFERENCES[1], (.138, .341, .229, .389), threshold=.62,
+        )
+        if second_marker:
+            if bonus_label or self._bonus_map_label(frame) is not None:
+                return BonusPage.ACTIVITY_SECOND
+            card_center = self._bonus_card_frame_center(frame)
+            return BonusPage.ACTIVITY_SECOND if card_center is not None and card_center[0] < .205 else None
         if bonus_label and self._control_visible(
-            frame, "005/stamina-map-02-bonus-unlocked.png", (0.473, 0.899, 0.527, 0.949),
+            frame, ACTIVITY_MAP_REFERENCES[1], (.473, .899, .527, .949),
         ):
             return BonusPage.ACTIVITY_SECOND
         if "1/2" in footer_text or "112" in footer_text or self._control_visible(
-            frame, "005/stamina-map-01-prerequisites.png", (0.473, 0.899, 0.527, 0.949),
+            frame, ACTIVITY_MAP_REFERENCES[0], (.473, .899, .527, .949),
         ):
             return BonusPage.ACTIVITY_FIRST
 
@@ -790,10 +843,11 @@ class BonusAutomation:
         return None
 
     @staticmethod
-    def _ocr_contains_bonus(frame: np.ndarray) -> bool:
-        reader = _get_ocr()
-        text = "".join(str(item).upper() for item in reader.readtext(content_crop(frame), detail=0))
-        return "BONUS" in text
+    def _bonus_map_label(frame: np.ndarray) -> tuple[float, float] | None:
+        # Event artwork changes behind this fixed label, so read the Latin text
+        # directly when the older grayscale template does not match.
+        items = _ocr_region(frame, (.125, .325, .245, .405), allowlist=ascii_uppercase)
+        return next(((x, y) for word, score, x, y in items if word == "BONUS" and score >= .50), None)
 
     def _second_page_locked_feature_visible(self, frame: np.ndarray) -> bool:
         """Confirm the dark locked page with its local ``2/2`` page marker.
@@ -844,20 +898,16 @@ class BonusAutomation:
     def _bonus_stage_candidates(cls, frame: np.ndarray) -> list[tuple[tuple[float, float], str]]:
         """Locate BONUS semantically first; keep its fixed anchor as fallback."""
 
-        content = content_crop(frame)
-        height, width = content.shape[:2]
         candidates: list[tuple[tuple[float, float], str]] = []
 
-        # First choice: derive the card position from the literal BONUS label.
-        for box, text, confidence in _get_ocr().readtext(content, detail=1):
-            if confidence < 0.20 or "BONUS" not in str(text).upper():
-                continue
-            xs = [float(point[0]) for point in box]
-            ys = [float(point[1]) for point in box]
-            x_ratio = (sum(xs) / len(xs)) / width
-            label_bottom = max(ys) / height
-            candidates.append(((x_ratio, min(0.62, label_bottom + 0.12)), "BONUS 字体定位"))
-            break
+        label = cls._bonus_map_label(frame)
+        if label is None and (content := content_crop(frame)).shape[1] < content.shape[0] * 1.55:
+            # Keep the wider search for older layouts with a shifted label.
+            items = _ocr_region(frame, (0, 0, 1, 1))
+            label = next(((x, y) for word, score, x, y in items if "BONUS" in word.upper() and score >= .20), None)
+        if label is not None:
+            x, y = label
+            candidates.append(((x, min(.62, y + .12)), "BONUS 字体定位"))
 
         # Second choice: the white rounded stage-card frame is stable even
         # though the portrait inside it changes with each event.
@@ -875,8 +925,8 @@ class BonusAutomation:
                 for existing in deduplicated
             ):
                 deduplicated.append(candidate)
-        # The caller has already verified the page marker and BONUS card.
-        deduplicated.append((ACTIVITY_BONUS_ANCHOR, "已验证 BONUS 卡固定位置"))
+        # The caller has already confirmed the unlocked second page.
+        deduplicated.append((ACTIVITY_BONUS_ANCHOR, "第二页 BONUS 固定位置"))
         return deduplicated
 
     def _stamina_insufficient_visible(self, frame: np.ndarray) -> bool:
@@ -1110,6 +1160,8 @@ class BonusAutomation:
         """Switch the activity map and verify the destination independently."""
         current = frame
         source = self._activity_page_feature_state(frame)
+        if source in expected:
+            return current, source
         for attempt in range(2):
             self._paced_pause(1.0)
             self.daily.tap_content(current, 0.421 if left else 0.585, 0.920)
@@ -1121,7 +1173,10 @@ class BonusAutomation:
                 )
             except AutomationBlocked:
                 current = self.adb.screenshot(self.serial)
-                if attempt or self._activity_page_feature_state(current) != source:
+                current_page = self._activity_page_feature_state(current)
+                if current_page in expected:
+                    return current, current_page
+                if attempt or current_page != source:
                     raise
         raise AssertionError("unreachable")
 
@@ -1177,18 +1232,27 @@ class BonusAutomation:
 
         current = frame
         candidates = self._bonus_stage_candidates(frame)
+        # The map may become recognizable before it accepts input after settlement.
+        # Retry the fixed card once, only after confirming page 2 again.
+        candidates.append((ACTIVITY_BONUS_ANCHOR, "复核后的第二页 BONUS 固定位置"))
         for attempt, (target, evidence) in enumerate(candidates, start=1):
             self.logger(f"BONUS：使用{evidence}进入关卡")
             self.daily.tap_content(current, *target)
             try:
-                ready, (_, cost, insufficient) = self._await_current_prep(None, "BONUS")
-                if insufficient:
-                    return self._return_without_replenishing(ready), None, cost, True
-                return ready, "BONUS", cost, False
+                ready, (_, cost, insufficient) = self._await_current_prep(None, "BONUS", capture_timeout=False)
             except AutomationBlocked:
                 current = self.adb.screenshot(self.serial)
-                if attempt == len(candidates) or self._activity_page_feature_state(current) != BonusPage.ACTIVITY_SECOND:
+                on_second_page = self._activity_page_feature_state(current) == BonusPage.ACTIVITY_SECOND
+                if on_second_page and attempt < len(candidates):
+                    continue
+                details = None if on_second_page else self._ready_details(current)
+                if details is None or details[0] != "BONUS":
+                    self.daily.capture("BUG-bonus-BONUS 备战页")
                     raise
+                ready, (_, cost, insufficient) = current, details
+            if insufficient:
+                return self._return_without_replenishing(ready), None, cost, True
+            return ready, "BONUS", cost, False
         raise AssertionError("unreachable")
 
     def _open_first_page_prerequisite(self, frame: np.ndarray) -> tuple[np.ndarray, str | None, int, bool]:
@@ -1329,6 +1393,9 @@ class BonusAutomation:
         self.daily.tap_content(current, label[2], label[3])
         confirm, start = self._await_evidence(ready_to_start, "备用装备与开战确认")
         self.daily.tap_content(confirm, *start)
+        return self._wait_for_battle_entry()
+
+    def _wait_for_battle_entry(self) -> np.ndarray:
         battle, _ = self._wait({BonusPage.BATTLE}, "进入战斗", timeout=30.0)
         return battle
 
@@ -1393,13 +1460,13 @@ class BonusAutomation:
             self.adb.raise_if_cancelled()
             time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
-    def _run_combat_with_one_restart(self, initial: np.ndarray) -> tuple[np.ndarray, bool]:
+    def _run_combat_with_one_restart(self) -> tuple[np.ndarray, bool]:
         for attempt in range(1, 3):
             result = CombatController(
                 self.adb,
                 self.serial,
                 logger=self.logger,
-            ).run(initial, self._observe_combat)
+            ).run(self._observe_combat)
             settled = self.adb.screenshot(self.serial)
             page = self.recognize(settled)
             if result.observation == CombatObservation.STOP:
@@ -1420,7 +1487,7 @@ class BonusAutomation:
                     (0.280, 0.865),
                     "重新开始确认",
                 )
-                initial, _ = self._wait({BonusPage.BATTLE}, "重新开始后的战斗", timeout=30.0)
+                self._wait({BonusPage.BATTLE}, "重新开始后的战斗", timeout=30.0)
                 continue
 
             self.logger("BONUS：同一关连续失败2次，退出并停止体力任务")
@@ -1469,8 +1536,8 @@ class BonusAutomation:
                     )
 
             self.logger(f"BONUS：{title} 备战显示消耗 {cost} 体力")
-            battle = self._select_backup_and_start(ready)
-            result, success = self._run_combat_with_one_restart(battle)
+            self._select_backup_and_start(ready)
+            result, success = self._run_combat_with_one_restart()
             if not success:
                 return BonusRunResult(successful, spent, failed_in_combat=True, settled_stage=settled_stage)
             if not is_bonus or not self._bonus_clear_seen:

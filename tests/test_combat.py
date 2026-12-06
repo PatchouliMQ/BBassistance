@@ -1,7 +1,7 @@
 import subprocess
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import cv2
 import numpy as np
@@ -19,8 +19,9 @@ from bh2_assistant.combat import (
 
 
 class RecordingAdb(AdbClient):
-    def __init__(self):
+    def __init__(self, frame=None):
         super().__init__("adb")
+        self.frame = frame
         self.commands = []
         self.keys = []
         self.swipes = []
@@ -34,6 +35,16 @@ class RecordingAdb(AdbClient):
 
     def swipe(self, serial, x1, y1, x2, y2, duration_ms=500):
         self.swipes.append((serial, x1, y1, x2, y2, duration_ms))
+
+    def screenshot(self, serial):
+        return self.frame
+
+
+def battle_frame():
+    hsv = np.zeros((600, 900, 3), dtype=np.uint8)
+    hsv[0:60, 0:450] = (165, 220, 240)
+    hsv[0:55, 830:900] = (100, 220, 240)
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
 
 class AdbRawKeyTests(unittest.TestCase):
@@ -65,11 +76,7 @@ class AdbRawKeyTests(unittest.TestCase):
 
 class CombatVisionTests(unittest.TestCase):
     def test_hud_requires_both_hp_bar_and_pause_control(self):
-        frame = np.zeros((600, 900, 3), dtype=np.uint8)
-        hsv = np.zeros_like(frame)
-        hsv[0:60, 0:450] = (165, 220, 240)
-        hsv[0:55, 830:900] = (100, 220, 240)
-        frame = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+        frame = battle_frame()
         self.assertTrue(battle_hud_visible(frame))
         frame[:, 830:900] = 0
         self.assertFalse(battle_hud_visible(frame))
@@ -90,24 +97,69 @@ class CombatVisionTests(unittest.TestCase):
 
 class CombatControllerTests(unittest.TestCase):
     @patch("bh2_assistant.combat.time.sleep", return_value=None)
-    def test_holds_d_uses_weapon_touch_pulses_s_and_always_releases(self, _sleep):
-        adb = RecordingAdb()
-        frame = np.zeros((100, 150, 3), dtype=np.uint8)
-        controller = CombatController(
-            adb,
-            "device",
-            CombatConfig(max_cycles=3, attack_window_seconds=2.8),
-        )
+    def test_adb_uses_only_the_right_joystick_then_pauses_before_observing(self, sleep):
+        adb = RecordingAdb(battle_frame())
+        controller = CombatController(adb, "device", CombatConfig(max_cycles=3))
 
-        result = controller.run(frame, lambda _cycle: CombatObservation.STOP)
+        def observe(cycle):
+            self.assertEqual(len(adb.swipes), cycle)
+            self.assertEqual(sleep.call_count, cycle)
+            return CombatObservation.CONTINUE if cycle == 1 else CombatObservation.STOP
+
+        result = controller.run(observe)
 
         self.assertEqual(result.observation, CombatObservation.STOP)
+        self.assertEqual(result.cycles, 2)
+        self.assertEqual(adb.swipes, [("device", 119, 465, 184, 465, 2800)] * 2)
+        self.assertEqual(adb.keys, [])
+        self.assertEqual(sleep.call_args_list, [call(1.0)] * 2)
+
+    def test_adb_does_not_touch_the_screen_without_a_battle_hud(self):
+        adb = RecordingAdb(np.zeros((600, 900, 3), dtype=np.uint8))
+        controller = CombatController(adb, "device")
+
+        def observe(_cycle):
+            self.fail("No cycle should run without a battle HUD")
+
+        result = controller.run(observe)
+
+        self.assertEqual((result.observation, result.cycles), (CombatObservation.STOP, 0))
+        self.assertEqual(adb.swipes, [])
+        self.assertEqual(adb.keys, [])
+
+    @patch("bh2_assistant.combat.time.sleep", return_value=None)
+    def test_adb_joystick_respects_the_movement_cycle_limit(self, _sleep):
+        adb = RecordingAdb(battle_frame())
+        controller = CombatController(adb, "device", CombatConfig(max_cycles=2))
+
+        result = controller.run(lambda _cycle: CombatObservation.CONTINUE)
+
+        self.assertEqual(result.cycles, 2)
+        self.assertEqual(len(adb.swipes), 2)
+
+    @patch("bh2_assistant.combat.time.sleep", return_value=None)
+    def test_host_sends_only_d_and_releases_it(self, _sleep):
+        controller = CombatController(AdbClient("adb"), "device")
+        with (
+            patch.object(controller, "_focus_mumu_window", return_value=True),
+            patch.object(controller, "_host_key") as key,
+        ):
+            result = controller.run(lambda _cycle: CombatObservation.STOP)
+
         self.assertEqual(result.cycles, 1)
-        self.assertEqual(adb.swipes, [("device", 136, 88, 136, 88, 2800)])
-        self.assertEqual(
-            [(code, pressed) for _, code, pressed, _ in adb.keys],
-            [(32, True), (31, True), (31, False), (32, False)],
-        )
+        self.assertEqual(key.call_args_list, [call(0x44, True), call(0x44, False)])
+
+    @patch("bh2_assistant.combat.time.sleep", side_effect=AdbCancelled("stopped"))
+    def test_movement_releases_d_when_a_burst_is_interrupted(self, _sleep):
+        controller = CombatController(AdbClient("adb"), "device")
+        with (
+            patch.object(controller, "_focus_mumu_window", return_value=True),
+            patch.object(controller, "_host_key") as key,
+            self.assertRaises(AdbCancelled),
+        ):
+            controller.run(lambda _cycle: CombatObservation.STOP)
+
+        self.assertEqual(key.call_args_list, [call(0x44, True), call(0x44, False)])
 
 
 if __name__ == "__main__":
