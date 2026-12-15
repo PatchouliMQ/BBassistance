@@ -1,4 +1,4 @@
-崩崩小助手 v2.1 · Windows x64 便携版
+崩崩小助手 v2.2 · Windows x64 便携版
 
 1. 将压缩包完整解压到你有写入权限的目录，保持崩崩小助手.exe 和 _internal 在同一层。双击 EXE 启动，无需安装应用或 Python。
 
@@ -22,4 +22,4 @@
 
 本项目代码采用 GNU AGPL v3，随包提供 LICENSE。第三方组件的许可文本位于 THIRD-PARTY-NOTICES。
 本版本的对应源码及构建脚本
-https://github.com/PatchouliMQ/BBassistance/tree/v2.1
+https://github.com/PatchouliMQ/BBassistance/tree/v2.2

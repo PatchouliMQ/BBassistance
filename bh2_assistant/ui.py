@@ -842,6 +842,8 @@ class AutomationConsole:
     def _processing_mode_changed(self):
         try:
             mode = ProcessingMode(self.processing_mode_var.get())
+            if not self._raid_running:
+                self._refresh_raid_label()
             snapshot = self.account_store.load()
             if mode is ProcessingMode.SPECIFIED and not snapshot.selected_email:
                 self._log("指定账号处理：请在账号管理页选择一条账号并设为目标")
@@ -1351,7 +1353,7 @@ class AutomationConsole:
         self._set_runtime_status(message, self.GREEN)
         self._log(message)
 
-    def _daily_failed(self, message: str):
+    def _daily_failed(self, message: str, task_name: str = "每日任务"):
         self._busy = False
         self._set_daily_buttons_state("normal")
         self._reset_execution_buttons()
@@ -1367,7 +1369,7 @@ class AutomationConsole:
             self._log("任务已由用户手动停止")
             return
         self._set_runtime_status(f"任务暂停：{message}", self.WARN)
-        self._show_error(f"每日任务已暂停：{message}")
+        self._show_error(f"{task_name}已暂停：{message}")
 
     def _return_to_lobby(self, automation: DailyAutomation, serial: str) -> None:
         """Best-effort return to lobby after a task completes."""
@@ -1591,6 +1593,14 @@ class AutomationConsole:
             return
         self.raid_tail_wait_seconds = seconds
 
+    def _refresh_raid_label(self):
+        labels = {
+            ProcessingMode.CURRENT: "团本 · 当前账号",
+            ProcessingMode.MULTI: "团本 · 多账号",
+            ProcessingMode.SPECIFIED: "团本 · 指定账号",
+        }
+        self.raid_button.configure(text=labels[ProcessingMode(self.processing_mode_var.get())])
+
     def run_raid(self):
         if self._raid_running:
             self.request_manual_stop()
@@ -1606,25 +1616,48 @@ class AutomationConsole:
         self._processing_serial = serial
         self._set_daily_buttons_state("disabled")
         self.raid_button.configure(text="停止团本")
-        threading.Thread(target=self._raid_worker, args=(serial,), daemon=True).start()
+        mode = ProcessingMode(self.processing_mode_var.get())
+        threading.Thread(target=self._raid_worker, args=(serial, mode), daemon=True).start()
 
-    def _raid_worker(self, serial):
+    def _raid_worker(self, serial, mode):
         from .raid import RaidAutomation
         try:
             session = datetime.now().strftime("%Y%m%d-%H%M%S")
-            automation = self._make_automation(serial, f"raid-{session}")
-            detail = RaidAutomation(automation).run(
-                automation.capture("raid-start"), tail_wait_seconds=self.raid_tail_wait_seconds,
+            root = ROOT_DIR / "runtime" / f"raid-{session}"
+            log = self._workflow_logger(root)
+
+            def run_account(email, frame, artifact_dir):
+                automation = DailyAutomation(
+                    self.adb, serial, REFERENCE_ROOT, artifact_dir,
+                    logger=self._workflow_logger(artifact_dir, mask_email(email) if email else "当前账号"),
+                    account_email=email,
+                )
+                detail = RaidAutomation(automation).run(
+                    automation.capture("raid-start", frame=frame), tail_wait_seconds=self.raid_tail_wait_seconds,
+                )
+                return DailyRunOutcome(True, detail)
+
+            if mode is ProcessingMode.CURRENT:
+                outcome = run_account("", self.adb.screenshot(serial), root)
+                self.root.after(0, self._raid_finished, outcome.detail, False)
+                return
+            coordinator = AccountDailyCoordinator(
+                self.adb, serial, self.account_store, root, run_account, logger=log, history=None,
             )
-            self.root.after(0, self._raid_finished, detail, False)
+            results = coordinator.run(mode)
+            completed = sum(result.completed for result in results)
+            detail = f"完成 {completed}/{len(results)} 个账号"
+            if len(results) == 1:
+                detail = results[0].detail
+            self.root.after(0, self._raid_finished, detail, completed != len(results))
         except Exception as exc:
             self.root.after(0, self._raid_finished, str(exc), True)
 
     def _raid_finished(self, detail, failed):
         self._raid_running = False
-        self.raid_button.configure(text="团本 · 当前账号")
+        self._refresh_raid_label()
         if failed:
-            self._daily_failed(detail)
+            self._daily_failed(detail, "团本")
         else:
             self._daily_finished("团本：" + detail)
 

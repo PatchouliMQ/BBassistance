@@ -35,6 +35,21 @@ class AccountDailyCoordinatorTests(TestCase):
             history=self.history,
         )
 
+    def test_raid_only_visits_active_accounts_independently_of_daily_history(self):
+        self.store.load.return_value = AccountSnapshot((
+            AccountRecord("a@example.com", True),
+            AccountRecord("off@example.com", False),
+            AccountRecord("b@example.com", True),
+        ), True, 1)
+        self.history.record("a@example.com", completed=True, day=TODAY)
+        self.coordinator.history = None
+        self.run_account.side_effect = [AccountError("未确认关卡"), DailyRunOutcome(True, "团本完成")]
+        results = self.coordinator.run(ProcessingMode.MULTI)
+        self.assertEqual(self.login.switch_to.call_args_list, [call("a@example.com"), call("b@example.com")])
+        self.assertEqual([result.completed for result in results], [False, True])
+        self.assertTrue(self.history.succeeded("a@example.com", day=TODAY))
+        self.assertIsNone(self.history.read("b@example.com", day=TODAY))
+
     def test_all_prior_successes_skip_before_any_emulator_operation(self):
         self.store.load.return_value = AccountSnapshot((AccountRecord("a@example.com", True),), True, 1)
         self.history.record("a@example.com", completed=True, day=TODAY)

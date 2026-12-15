@@ -73,7 +73,7 @@ class AccountDailyCoordinator:
         run_account: Callable[[str, np.ndarray, Path], DailyRunOutcome],
         logger: Callable[[str], None] | None = None,
         *,
-        history: ProcessingHistory,
+        history: ProcessingHistory | None,
         redemption_history: ProcessingHistory | None = None,
     ):
         self.adb = adb
@@ -96,7 +96,7 @@ class AccountDailyCoordinator:
         targets = resolve_processing_accounts(snapshot, selected_mode)
         checked_day = game_day()
         def succeeded(account, day):
-            return self.history.succeeded(account.email, day=day) and (
+            return self.history is not None and self.history.succeeded(account.email, day=day) and (
                 self.redemption_history is None or self.redemption_history.succeeded(account.email, day=day)
             )
 
@@ -151,10 +151,14 @@ class AccountDailyCoordinator:
             except Exception as exc:
                 outcome = DailyRunOutcome(False, str(exc))
             attempted = True
-            self.history.record(account.email, completed=outcome.completed, day=attempt_day)
+            if self.history is not None:
+                self.history.record(account.email, completed=outcome.completed, day=attempt_day)
             if self.redemption_history is not None and outcome.redemption_completed:
                 self.redemption_history.record(account.email, completed=True, day=attempt_day)
             results.append(AccountRunResult(account.email, outcome.completed, outcome.detail))
             marker = "成功" if outcome.completed else "未完成"
-            self.logger(f"账号处理{marker}：{account.masked_email}，已记录 {attempt_day.isoformat()} 游戏日。{outcome.detail}")
+            if self.history is None:
+                self.logger(f"团本{marker}：{account.masked_email}，{outcome.detail}")
+            else:
+                self.logger(f"账号处理{marker}：{account.masked_email}，已记录 {attempt_day.isoformat()} 游戏日。{outcome.detail}")
         return tuple(results)

@@ -115,23 +115,26 @@ def _nodes_at_centers(hsv, white_frames, centers):
         ]
         if len(nearby) == 1:
             anchors.add(number)
-        nodes.append(RaidNode(number, x, y, nearby[0] if len(nearby) == 1 else None))
+        opened = nearby[0] if len(nearby) == 1 else None
+        if len(nearby) == 1 and opened is None and _progress_visible(hsv, x, y):
+            opened = True
+        nodes.append(RaidNode(number, x, y, opened))
     return tuple(nodes), anchors
 
 
-def _three_stage_boss_progress_visible(hsv: np.ndarray) -> bool:
-    """Recognize the vertical synchronization meter beside the central portrait."""
+def _progress_visible(hsv: np.ndarray, cx: float, cy: float) -> bool:
+    """Recognize the vertical synchronization meter beside a portrait."""
     height, width = hsv.shape[:2]
-    left, right = round(width * .474), round(width * .498)
-    top, bottom = round(height * .268), round(height * .449)
+    left, right = round(width * (cx + .045)), round(width * (cx + .069))
+    top, bottom = round(height * (cy - .088)), round(height * (cy + .093))
     meter_area = hsv[top:bottom, left:right]
     white = cv2.inRange(meter_area, (0, 0, 182), (179, 65, 255))
     contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for contour in contours:
         x, y, w, h = cv2.boundingRect(contour)
         if not (
-            .481 <= (left + x + w / 2) / width <= .492
-            and .271 <= (top + y) / height <= .291
+            .052 <= (left + x + w / 2) / width - cx <= .063
+            and -.085 <= (top + y) / height - cy <= -.065
             and .006 <= w / width <= .014
             and .140 <= h / height <= .175
         ):
@@ -154,7 +157,7 @@ def raid_nodes(frame) -> tuple[RaidNode, ...]:
         short_nodes, short_anchors = _nodes_at_centers(hsv, white_frames, THREE_STAGE_CENTERS)
         if 4 in short_anchors and len(short_anchors) >= 3:
             boss = short_nodes[-1]
-            if boss.opened is not True and _three_stage_boss_progress_visible(hsv):
+            if boss.opened is not True and _progress_visible(hsv, boss.x, boss.y):
                 return (*short_nodes[:-1], replace(boss, opened=True))
             return short_nodes
     if len(white_frames) == 4 and len(anchors) < 4:

@@ -1,4 +1,4 @@
-"""Create the v2.1 Windows ZIP from a clean PyInstaller build."""
+"""Create the v2.2 Windows ZIP from a clean PyInstaller build."""
 
 import argparse
 from importlib.metadata import distributions
@@ -94,7 +94,7 @@ def main() -> None:
         parser.error(str(exc))
 
     project = Path(__file__).resolve().parent.parent
-    root = PurePosixPath("崩崩小助手-v2.1")
+    root = PurePosixPath("崩崩小助手-v2.2")
     args.archive.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(args.archive, "x", compression=ZIP_DEFLATED, compresslevel=3, strict_timestamps=False) as archive:
         for path in files:

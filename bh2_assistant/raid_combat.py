@@ -205,7 +205,6 @@ class RaidCombatController:
             if not in_battle:
                 self.daily.capture('BUG-raid-entry-hud-unconfirmed', frame=frame)
                 raise AutomationBlocked('团本入场后未确认战斗界面')
-        entered_at = time.monotonic()
         forward_steps = changed_samples = 0
         movement_confirmed = self.full_auto
         if self.full_auto:
@@ -258,10 +257,6 @@ class RaidCombatController:
                 previous = sample_tail_background(frame)
                 moved = True
                 continue
-            battle_seconds = observed_at - entered_at
-            if not self.full_auto and battle_seconds >= WISH_CUP_TAIL_FALLBACK_SECONDS:
-                self.daily.logger(f'团本：入场 {battle_seconds:.1f} 秒，执行解除愿望杯并左移兜底')
-                break
             current = sample_tail_background(frame)
             if start_scene is not None and not moved:
                 moved = (cv2.absdiff(start_scene, scenery(frame)) > 20).mean() > .10
@@ -276,8 +271,12 @@ class RaidCombatController:
                 stable_scene = current
                 stable_since = observed_at
                 continue
-            if observed_at - stable_since >= tail_wait_seconds:
+            stable_seconds = observed_at - stable_since
+            if stable_seconds >= tail_wait_seconds:
                 if not raid_exit_halo_visible(frame):
+                    if not self.full_auto and stable_seconds >= WISH_CUP_TAIL_FALLBACK_SECONDS:
+                        self.daily.logger(f'团本：背景连续稳定 {stable_seconds:.1f} 秒，执行解除愿望杯并左移兜底')
+                        break
                     if not waiting_for_halo:
                         self.daily.logger('团本：场景背景已停稳，等待通关光环出现')
                         waiting_for_halo = True
